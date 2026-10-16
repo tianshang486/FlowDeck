@@ -1,0 +1,612 @@
+"""数据访问层（纯函数式仓储：每个函数内部自行开关 Session）。
+
+时间统一使用 naive 本地时间（datetime.now()），见 models.py 的说明。
+"""
+
+import json
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+from sqlalchemy import case, func, inspect, text
+
+from flowdeck.config import settings
+from flowdeck.notifications.rules import NotificationRuleSchema
+from flowdeck.schemas import PipelineRunStatus
+
+from . import models
+from .base import Base, SessionLocal, get_engine
+
+
+def _status_value(status: Union[str, PipelineRunStatus]) -> str:
+    """接受 str 或 PipelineRunStatus，统一转成 str 存库。"""
+    if isinstance(status, PipelineRunStatus):
+        return status.value
+    return status
+
+
+def _local_midnight(now: Optional[datetime] = None) -> datetime:
+    """本地时间当日零点。"""
+    now = now or datetime.now()
+    return now.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def _run_summary(run: models.PipelineRun) -> Dict[str, Any]:
+    return {
+        "id": run.id,
+        "pipeline_id": run.pipeline_id,
+        "trigger_id": run.trigger_id,
+        "status": run.status,
+        "start_time": run.start_time,
+        "end_time": run.end_time,
+        "duration": run.duration,
+        "reason": run.reason,
+        "error": run.error,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 初始化
+# ---------------------------------------------------------------------------
+
+
+def init_db() -> None:
+    """创建全部表（幂等）+ 补齐新增列（SQLite create_all 不改已有表结构）。"""
+    engine = get_engine()
+    Base.metadata.create_all(bind=engine)
+    _migrate_schema(engine)
+
+
+def _migrate_schema(engine) -> None:
+    """轻量迁移：按表逐列检查，缺列则 ALTER TABLE ADD COLUMN。"""
+    inspector = inspect(engine)
+    tables = set(inspector.get_table_names())
+
+    if "job_overrides" in tables:
+        columns = {col["name"] for col in inspector.get_columns("job_overrides")}
+        if "resume_at" not in columns:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE job_overrides ADD COLUMN resume_at DATETIME"))
+
+    if "notification_rules" in tables:
+        columns = {col["name"] for col in inspector.get_columns("notification_rules")}
+        if "mentioned_list" not in columns:
+            with engine.begin() as conn:
+                conn.execute(
+                    text("ALTER TABLE notification_rules ADD COLUMN mentioned_list TEXT")
+                )
+
+
+# ---------------------------------------------------------------------------
+# Runs
+# ---------------------------------------------------------------------------
+
+
+def create_pipeline_run(
+    pipeline_id: str,
+    trigger_id: str,
+    status: Union[str, PipelineRunStatus],
+    start_time: datetime,
+    reason: str = "manual",
+    input_params: Optional[dict] = None,
+) -> models.PipelineRun:
+    with SessionLocal() as db:
+        run = models.PipelineRun(
+            pipeline_id=pipeline_id,
+            trigger_id=trigger_id,
+            status=_status_value(status),
+            start_time=start_time,
+            reason=reason,
+            input_params=(
+                json.dumps(input_params, default=str, ensure_ascii=False)
+                if input_params
+                else None
+            ),
+        )
+        db.add(run)
+        db.commit()
+        db.refresh(run)
+        return run
+
+
+def update_run_status(
+    run_id: int,
+    status: Union[str, PipelineRunStatus],
+    end_time: Optional[datetime] = None,
+    duration: Optional[float] = None,
+    error: Optional[str] = None,
+) -> Optional[models.PipelineRun]:
+    with SessionLocal() as db:
+        run = db.get(models.PipelineRun, run_id)
+        if run is None:
+            return None
+
+        run.status = _status_value(status)
+        if end_time is not None:
+            run.end_time = end_time
+        if duration is not None:
+            run.duration = duration
+        if error is not None:
+            run.error = error
+
+        db.commit()
+        db.refresh(run)
+        return run
+
+
+def get_run(run_id: int) -> Optional[models.PipelineRun]:
+    with SessionLocal() as db:
+        return db.get(models.PipelineRun, run_id)
+
+
+def list_runs(
+    pipeline_id: Optional[str] = None,
+    status: Optional[Union[str, PipelineRunStatus]] = None,
+    page: int = 1,
+    page_size: int = 20,
+    order_desc: bool = True,
+) -> Tuple[List[models.PipelineRun], int]:
+    with SessionLocal() as db:
+        query = db.query(models.PipelineRun)
+
+        if pipeline_id:
+            query = query.filter(models.PipelineRun.pipeline_id == pipeline_id)
+        if status:
+            query = query.filter(models.PipelineRun.status == _status_value(status))
+
+        total = query.count()
+
+        order = (
+            models.PipelineRun.id.desc()
+            if order_desc
+            else models.PipelineRun.id.asc()
+        )
+        runs = (
+            query.order_by(order)
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+            .all()
+        )
+
+        return runs, total
+
+
+def list_failed_recent(limit: int = 10) -> List[models.PipelineRun]:
+    with SessionLocal() as db:
+        return (
+            db.query(models.PipelineRun)
+            .filter(models.PipelineRun.status == PipelineRunStatus.FAILED.value)
+            .order_by(models.PipelineRun.id.desc())
+            .limit(limit)
+            .all()
+        )
+
+
+def delete_runs_before(cutoff: datetime) -> List[int]:
+    """删除 start_time 早于 cutoff 的 runs（连同 task_runs），返回被删的 run id 列表。"""
+    with SessionLocal() as db:
+        ids = [
+            row[0]
+            for row in db.query(models.PipelineRun.id)
+            .filter(models.PipelineRun.start_time < cutoff)
+            .all()
+        ]
+
+        if ids:
+            db.query(models.TaskRun).filter(
+                models.TaskRun.run_id.in_(ids)
+            ).delete(synchronize_session=False)
+            db.query(models.PipelineRun).filter(
+                models.PipelineRun.id.in_(ids)
+            ).delete(synchronize_session=False)
+            db.commit()
+
+        return ids
+
+
+def count_runs_in_window(
+    pipeline_id: str,
+    trigger_id: str,
+    start: datetime,
+    end: datetime,
+) -> int:
+    """统计时间窗 [start, end) 内的运行数（missed 巡检用）。"""
+    with SessionLocal() as db:
+        return (
+            db.query(func.count(models.PipelineRun.id))
+            .filter(
+                models.PipelineRun.pipeline_id == pipeline_id,
+                models.PipelineRun.trigger_id == trigger_id,
+                models.PipelineRun.start_time >= start,
+                models.PipelineRun.start_time < end,
+            )
+            .scalar()
+            or 0
+        )
+
+
+def count_all_runs() -> int:
+    with SessionLocal() as db:
+        return db.query(func.count(models.PipelineRun.id)).scalar() or 0
+
+
+def count_runs_before(cutoff: datetime) -> int:
+    """start_time 早于 cutoff 的 run 数量（按当前保留策略的「待清理数」）。"""
+    with SessionLocal() as db:
+        return (
+            db.query(func.count(models.PipelineRun.id))
+            .filter(models.PipelineRun.start_time < cutoff)
+            .scalar()
+            or 0
+        )
+
+
+# ---------------------------------------------------------------------------
+# TaskRuns
+# ---------------------------------------------------------------------------
+
+
+def create_task_run(
+    run_id: int,
+    task_id: str,
+    status: Union[str, PipelineRunStatus],
+    start_time: datetime,
+) -> models.TaskRun:
+    with SessionLocal() as db:
+        task_run = models.TaskRun(
+            run_id=run_id,
+            task_id=task_id,
+            status=_status_value(status),
+            start_time=start_time,
+        )
+        db.add(task_run)
+        db.commit()
+        db.refresh(task_run)
+        return task_run
+
+
+def update_task_run(
+    task_run_id: int,
+    status: Union[str, PipelineRunStatus],
+    end_time: Optional[datetime] = None,
+    duration: Optional[float] = None,
+    error: Optional[str] = None,
+) -> Optional[models.TaskRun]:
+    with SessionLocal() as db:
+        task_run = db.get(models.TaskRun, task_run_id)
+        if task_run is None:
+            return None
+
+        task_run.status = _status_value(status)
+        if end_time is not None:
+            task_run.end_time = end_time
+        if duration is not None:
+            task_run.duration = duration
+        if error is not None:
+            task_run.error = error
+
+        db.commit()
+        db.refresh(task_run)
+        return task_run
+
+
+def get_task_runs(run_id: int) -> List[models.TaskRun]:
+    with SessionLocal() as db:
+        return (
+            db.query(models.TaskRun)
+            .filter(models.TaskRun.run_id == run_id)
+            .order_by(models.TaskRun.id.asc())
+            .all()
+        )
+
+
+# ---------------------------------------------------------------------------
+# 统计
+# ---------------------------------------------------------------------------
+
+
+def _status_counts(db, since: datetime) -> Dict[str, int]:
+    rows = (
+        db.query(models.PipelineRun.status, func.count(models.PipelineRun.id))
+        .filter(models.PipelineRun.start_time >= since)
+        .group_by(models.PipelineRun.status)
+        .all()
+    )
+
+    counts = {status.value: 0 for status in PipelineRunStatus}
+    for status, count in rows:
+        counts[status] = count
+    return counts
+
+
+def dashboard_summary() -> Dict[str, Any]:
+    """仪表盘汇总：今日/近 7 天各状态计数 + 最近失败列表（边界按本地零点）。"""
+    today_zero = _local_midnight()
+    week_start = today_zero - timedelta(days=6)  # 含今日共 7 个自然日
+
+    with SessionLocal() as db:
+        today = _status_counts(db, today_zero)
+        week = _status_counts(db, week_start)
+
+        recent_failures = [
+            _run_summary(run)
+            for run in db.query(models.PipelineRun)
+            .filter(models.PipelineRun.status == PipelineRunStatus.FAILED.value)
+            .order_by(models.PipelineRun.id.desc())
+            .limit(10)
+            .all()
+        ]
+
+    return {
+        "today": today,
+        "week": week,
+        "recent_failures": recent_failures,
+    }
+
+
+def pipeline_stats(pipeline_id: str, days: int = 90) -> Dict[str, Any]:
+    """单 pipeline 统计：按日聚合 [{date,total,succeeded,failed,avg_duration}] + 最近 200 条 run 摘要。"""
+    since = _local_midnight() - timedelta(days=days - 1)
+
+    with SessionLocal() as db:
+        date_col = func.date(models.PipelineRun.start_time)
+
+        daily_rows = (
+            db.query(
+                date_col.label("date"),
+                func.count(models.PipelineRun.id).label("total"),
+                func.sum(
+                    case(
+                        (
+                            models.PipelineRun.status
+                            == PipelineRunStatus.SUCCEEDED.value,
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ).label("succeeded"),
+                func.sum(
+                    case(
+                        (models.PipelineRun.status == PipelineRunStatus.FAILED.value, 1),
+                        else_=0,
+                    )
+                ).label("failed"),
+                func.avg(models.PipelineRun.duration).label("avg_duration"),
+            )
+            .filter(
+                models.PipelineRun.pipeline_id == pipeline_id,
+                models.PipelineRun.start_time >= since,
+            )
+            .group_by(date_col)
+            .order_by(date_col.asc())
+            .all()
+        )
+
+        daily = [
+            {
+                "date": str(row.date),
+                "total": row.total,
+                "succeeded": row.succeeded or 0,
+                "failed": row.failed or 0,
+                "avg_duration": (
+                    round(row.avg_duration, 3) if row.avg_duration is not None else None
+                ),
+            }
+            for row in daily_rows
+        ]
+
+        recent_runs = [
+            _run_summary(run)
+            for run in db.query(models.PipelineRun)
+            .filter(models.PipelineRun.pipeline_id == pipeline_id)
+            .order_by(models.PipelineRun.id.desc())
+            .limit(200)
+            .all()
+        ]
+
+    return {"daily": daily, "runs": recent_runs}
+
+
+# ---------------------------------------------------------------------------
+# JobOverrides（暂停 / 禁用）
+# ---------------------------------------------------------------------------
+
+
+def set_override(
+    pipeline_id: str, trigger_id: str = "", resume_at: Optional[datetime] = None
+) -> None:
+    """写入暂停/禁用状态（行存在即暂停；幂等，重复暂停会刷新 resume_at）。"""
+    with SessionLocal() as db:
+        exists = (
+            db.query(models.JobOverride)
+            .filter(
+                models.JobOverride.pipeline_id == pipeline_id,
+                models.JobOverride.trigger_id == trigger_id,
+            )
+            .first()
+        )
+
+        if exists is None:
+            db.add(
+                models.JobOverride(
+                    pipeline_id=pipeline_id,
+                    trigger_id=trigger_id,
+                    created_at=datetime.now(),
+                    resume_at=resume_at,
+                )
+            )
+        else:
+            exists.resume_at = resume_at
+        db.commit()
+
+
+def clear_override(pipeline_id: str, trigger_id: str = "") -> None:
+    with SessionLocal() as db:
+        db.query(models.JobOverride).filter(
+            models.JobOverride.pipeline_id == pipeline_id,
+            models.JobOverride.trigger_id == trigger_id,
+        ).delete(synchronize_session=False)
+        db.commit()
+
+
+def is_pipeline_paused(pipeline_id: str) -> bool:
+    return get_pipeline_override(pipeline_id) is not None
+
+
+def get_pipeline_override(pipeline_id: str) -> Optional[models.JobOverride]:
+    """pipeline 级暂停行（含 resume_at），未暂停返回 None。"""
+    with SessionLocal() as db:
+        return (
+            db.query(models.JobOverride)
+            .filter(
+                models.JobOverride.pipeline_id == pipeline_id,
+                models.JobOverride.trigger_id == "",
+            )
+            .first()
+        )
+
+
+def is_trigger_disabled(pipeline_id: str, trigger_id: str) -> bool:
+    with SessionLocal() as db:
+        return (
+            db.query(models.JobOverride)
+            .filter(
+                models.JobOverride.pipeline_id == pipeline_id,
+                models.JobOverride.trigger_id == trigger_id,
+            )
+            .first()
+            is not None
+        )
+
+
+def list_overrides() -> List[models.JobOverride]:
+    with SessionLocal() as db:
+        return (
+            db.query(models.JobOverride).order_by(models.JobOverride.id.asc()).all()
+        )
+
+
+# ---------------------------------------------------------------------------
+# NotificationRules
+# ---------------------------------------------------------------------------
+
+_RULE_COLUMN_NAMES = (
+    "name",
+    "events",
+    "pipeline_pattern",
+    "webhook_url",
+    "template",
+    "mentioned_list",
+    "enabled",
+    "source",
+)
+
+
+def _rule_model_fields(
+    data: Union[Dict[str, Any], NotificationRuleSchema]
+) -> Dict[str, Any]:
+    """把 dict / NotificationRuleSchema 规范化为 NotificationRule 的字段 dict。"""
+    if isinstance(data, NotificationRuleSchema):
+        fields = data.model_dump()
+    else:
+        fields = dict(data)
+
+    fields = {key: value for key, value in fields.items() if key in _RULE_COLUMN_NAMES}
+
+    if "events" in fields:
+        fields["events"] = json.dumps(fields.get("events") or [], ensure_ascii=False)
+
+    if "mentioned_list" in fields:
+        fields["mentioned_list"] = json.dumps(
+            fields.get("mentioned_list") or [], ensure_ascii=False
+        )
+
+    fields.setdefault("source", "ui")
+    return fields
+
+
+def list_rules_db() -> List[models.NotificationRule]:
+    with SessionLocal() as db:
+        return (
+            db.query(models.NotificationRule)
+            .order_by(models.NotificationRule.id.asc())
+            .all()
+        )
+
+
+def create_rule(
+    data: Union[Dict[str, Any], NotificationRuleSchema]
+) -> models.NotificationRule:
+    fields = _rule_model_fields(data)
+
+    with SessionLocal() as db:
+        rule = models.NotificationRule(**fields)
+        db.add(rule)
+        db.commit()
+        db.refresh(rule)
+        return rule
+
+
+def update_rule(
+    rule_id: int, data: Union[Dict[str, Any], NotificationRuleSchema]
+) -> Optional[models.NotificationRule]:
+    fields = _rule_model_fields(data)
+
+    with SessionLocal() as db:
+        rule = db.get(models.NotificationRule, rule_id)
+        if rule is None:
+            return None
+
+        for key, value in fields.items():
+            setattr(rule, key, value)
+
+        db.commit()
+        db.refresh(rule)
+        return rule
+
+
+def delete_rule(rule_id: int) -> bool:
+    with SessionLocal() as db:
+        deleted = (
+            db.query(models.NotificationRule)
+            .filter(models.NotificationRule.id == rule_id)
+            .delete(synchronize_session=False)
+        )
+        db.commit()
+        return deleted > 0
+
+
+# ---------------------------------------------------------------------------
+# AppSettings（运行时键值设置）
+# ---------------------------------------------------------------------------
+
+SETTING_RETENTION_DAYS = "retention_days"
+SETTING_DISPLAY_TZ = "display_tz"
+
+
+def get_setting(key: str) -> Optional[str]:
+    with SessionLocal() as db:
+        row = db.get(models.AppSetting, key)
+        return row.value if row is not None else None
+
+
+def set_setting(key: str, value: str) -> None:
+    """写入设置（upsert）。"""
+    with SessionLocal() as db:
+        row = db.get(models.AppSetting, key)
+        if row is None:
+            db.add(models.AppSetting(key=key, value=value, updated_at=datetime.now()))
+        else:
+            row.value = value
+            row.updated_at = datetime.now()
+        db.commit()
+
+
+def get_retention_days() -> int:
+    """动态保留天数：DB app_settings 优先，回落 yaml/env 默认。0 或负数 = 不清理。"""
+    raw = get_setting(SETTING_RETENTION_DAYS)
+    if raw is not None:
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            pass  # 脏数据回落默认
+    return settings.retention_days

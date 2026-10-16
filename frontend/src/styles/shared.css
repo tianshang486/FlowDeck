@@ -1,0 +1,105 @@
+/*
+ * 跨视图共享的通用样式（全局非 scoped）。
+ *
+ * 约定：只收「两个以上文件重复定义」的模式；单处使用的样式留在各自
+ * 组件的 <style scoped> 里，不要为了集中而集中。
+ * 命名前缀 fd-（FlowDeck），page-loading / grid-2 为历史沿用名。
+ * 各文件可通过同名局部类覆盖本层属性（scoped 属性选择器优先级更高）。
+ */
+
+/* ---------------- 文本输入框基类 ----------------
+ * 边框 + focus 三件套；背景默认 surface-2（表单域），
+ * 独立搜索框/数值框用 .fd-input--surface 切到 surface。 */
+.fd-input {
+  padding: 7px 11px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 13px;
+  transition:
+    border-color var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.fd-input:hover {
+  border-color: var(--accent-line);
+}
+
+.fd-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: var(--shadow-focus);
+}
+
+.fd-input--mono {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
+.fd-input--surface {
+  background: var(--surface);
+}
+
+/* ---------------- 静态色标签 ----------------
+ * 只读的状态/事件小标签（非交互）；可点击的筛选 chips 各页自留。 */
+.fd-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 9px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  font-size: 11.5px;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+
+.fd-tag--danger {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: rgba(240, 85, 77, 0.25);
+}
+
+.fd-tag--success {
+  color: var(--success);
+  background: var(--success-soft);
+  border-color: rgba(52, 211, 153, 0.25);
+}
+
+.fd-tag--warning {
+  color: var(--warning);
+  background: var(--warning-soft);
+  border-color: rgba(245, 165, 36, 0.3);
+}
+
+.fd-tag--info {
+  color: var(--info);
+  background: var(--info-soft);
+  border-color: rgba(56, 209, 230, 0.28);
+}
+
+.fd-tag--neutral {
+  color: var(--text-muted);
+  background: var(--surface-2);
+  border-color: var(--border);
+}
+
+/* ---------------- 整页加载占位 ---------------- */
+.page-loading {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  justify-content: center;
+  padding: 40px 0;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+/* ---------------- 自适应两列栅格 ---------------- */
+.grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(400px, 1fr));
+  gap: 16px;
+  margin-bottom: 16px;
+  align-items: start;
+}

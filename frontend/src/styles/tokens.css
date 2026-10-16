@@ -1,0 +1,149 @@
+/* ============================================================
+   FlowDeck 设计令牌 —— 「工业调度指挥中心 × 精密仪表」
+   ------------------------------------------------------------
+   暗色主题 = 深墨蓝黑控制室 + 能量琥珀签名色 + 电光青辅助
+   浅色主题 = 暖纸白工作日模式（同 accent 语系）
+   全部变量在 [data-theme="light"] 中覆写。
+   ============================================================ */
+
+:root {
+  /* ---- 画布与表面 ---- */
+  --bg: #0a0e16;
+  --bg-soft: #0d1220;
+  --surface: #101823;
+  --surface-2: #16202e;
+  --surface-3: #1c2838;
+  --overlay: rgba(4, 7, 12, 0.62);
+
+  /* ---- 文本 ---- */
+  --text: #e8eef7;
+  --text-strong: #ffffff;
+  --text-muted: #8b96a8;
+  --text-faint: #5b6577;
+
+  /* ---- 签名色：能量琥珀 ---- */
+  --accent: #f5a524;
+  --accent-strong: #ffc24d;
+  --accent-contrast: #171003; /* 琥珀填充上的文字 */
+  --accent-soft: rgba(245, 165, 36, 0.12);
+  --accent-line: rgba(245, 165, 36, 0.32);
+
+  /* ---- 辅助色：电光青 ---- */
+  --info: #38d1e6;
+  --info-soft: rgba(56, 209, 230, 0.12);
+
+  /* ---- 状态色 ---- */
+  --success: #34d399;
+  --success-soft: rgba(52, 211, 153, 0.13);
+  --danger: #f0554d;
+  --danger-soft: rgba(240, 85, 77, 0.13);
+  --warning: #f5a524; /* 运行中 = 琥珀脉冲 */
+  --warning-soft: rgba(245, 165, 36, 0.13);
+  --skipped: #6b7889; /* 石板灰 */
+  --skipped-soft: rgba(107, 120, 137, 0.14);
+  --pending: #7d8798; /* 等待 = 暗淡 */
+  --pending-soft: rgba(125, 135, 152, 0.12);
+
+  /* ---- 边框 ---- */
+  --border: rgba(139, 150, 168, 0.16);
+  --border-strong: rgba(139, 150, 168, 0.3);
+  --card-border: rgba(139, 150, 168, 0.14);
+  --card-rim: rgba(245, 165, 36, 0.05); /* 暗色卡片微内发光边（accent 4~5%） */
+  --card-inset: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+
+  /* ---- 圆角 ---- */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 18px;
+  --radius-pill: 999px;
+
+  /* ---- 阴影（分层） ---- */
+  --shadow-1: 0 1px 2px rgba(2, 5, 10, 0.4), 0 4px 16px rgba(2, 5, 10, 0.32);
+  --shadow-2: 0 8px 32px rgba(2, 5, 10, 0.55), 0 2px 8px rgba(2, 5, 10, 0.4);
+  --shadow-glow: 0 0 24px rgba(245, 165, 36, 0.16);
+  --shadow-focus: 0 0 0 3px rgba(245, 165, 36, 0.22);
+
+  /* ---- 字体 ----
+     拉丁/数字：Chakra Petch（工业仪表感，标题+数字）
+     等宽：JetBrains Mono（日志终端 / 时间戳 / 时长）
+     中文：系统栈 */
+  --font-display: 'Chakra Petch', 'Microsoft YaHei UI', 'PingFang SC',
+    'Noto Sans SC', sans-serif;
+  --font-body: 'Microsoft YaHei UI', 'PingFang SC', 'Noto Sans SC',
+    'Segoe UI', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Mono', Consolas, 'Microsoft YaHei UI',
+    monospace;
+
+  /* ---- 背景纹理（CSS 生成） ---- */
+  --grid-line: rgba(139, 150, 168, 0.05);
+  --grid-size: 44px;
+  --noise-opacity: 0.022;
+
+  /* ---- 动效 ---- */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --transition-fast: 140ms ease;
+  --transition-base: 220ms var(--ease-out);
+
+  /* ---- 布局 ---- */
+  --sidebar-width: 232px;
+  --topbar-height: 56px;
+  --content-max: 1460px;
+
+  /* ---- 层级 ---- */
+  --z-topbar: 20;
+  --z-modal: 100;
+  --z-toast: 200;
+}
+
+/* ============================================================
+   浅色主题：暖纸白工作日模式
+   ============================================================ */
+[data-theme='light'] {
+  --bg: #f5f2ea;
+  --bg-soft: #efeadf;
+  --surface: #fffdf8;
+  --surface-2: #f3efe4;
+  --surface-3: #e9e3d4;
+  --overlay: rgba(35, 42, 54, 0.42);
+
+  --text: #232a36;
+  --text-strong: #12161f;
+  --text-muted: #6d7686;
+  --text-faint: #9aa2b1;
+
+  --accent: #d98a06;
+  --accent-strong: #b36d00;
+  --accent-contrast: #fffdf8;
+  --accent-soft: rgba(217, 138, 6, 0.12);
+  --accent-line: rgba(217, 138, 6, 0.4);
+
+  --info: #0a8fa6;
+  --info-soft: rgba(10, 143, 166, 0.1);
+
+  --success: #0e9f6e;
+  --success-soft: rgba(14, 159, 110, 0.11);
+  --danger: #d43c34;
+  --danger-soft: rgba(212, 60, 52, 0.1);
+  --warning: #c07a00;
+  --warning-soft: rgba(192, 122, 0, 0.12);
+  --skipped: #68727f;
+  --skipped-soft: rgba(104, 114, 127, 0.12);
+  --pending: #79828f;
+  --pending-soft: rgba(121, 130, 143, 0.1);
+
+  --border: rgba(35, 42, 54, 0.12);
+  --border-strong: rgba(35, 42, 54, 0.24);
+  --card-border: rgba(35, 42, 54, 0.1);
+  --card-rim: rgba(217, 138, 6, 0.06);
+  --card-inset: inset 0 1px 0 rgba(255, 255, 255, 0.6);
+
+  --shadow-1: 0 1px 2px rgba(35, 42, 54, 0.06), 0 4px 16px rgba(35, 42, 54, 0.07);
+  --shadow-2: 0 8px 32px rgba(35, 42, 54, 0.16), 0 2px 8px rgba(35, 42, 54, 0.08);
+  --shadow-glow: 0 0 24px rgba(217, 138, 6, 0.14);
+  --shadow-focus: 0 0 0 3px rgba(217, 138, 6, 0.25);
+
+  --grid-line: rgba(35, 42, 54, 0.045);
+  --noise-opacity: 0.03;
+}

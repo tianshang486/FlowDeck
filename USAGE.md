@@ -1,0 +1,431 @@
+# FlowDeck 使用与运维手册
+
+> FlowDeck 是一个自研 Python 调度框架：APScheduler 3.x 的现代化前台，FastAPI + SQLite 后端，Vue3 构建的 Web 控制台已内置在 Python 包中（无需 Node 环境，开箱即用），并兼容 plombery 的 Python API。
+
+## 1. 简介
+
+FlowDeck 的核心能力：
+
+- **代码即配置**：`@task` 定义任务、`register_pipeline(...)` 注册流水线，Cron/Interval 触发器随代码声明
+- **Web 控制台**：仪表盘、流水线管理、实时日志终端、运行统计图表、通知规则管理，全部内置
+- **暂停留痕**：UI 暂停后定时触发记为 SKIPPED（有迹可查），手动触发不受影响，重启后状态保持
+- **失败告警**：failed / succeeded / timeout / missed 四类事件推送到 webhook（企业微信模板开箱即用）
+- **漏跑巡检**：每小时自动对比「预期触发数 vs 实际运行数」，漏跑即告警
+- **本地时间**：日志与数据库统一使用本地时区（根修 plombery 的 UTC 缺陷）
+
+## 2. 环境要求与安装
+
+- Python **>= 3.10**
+- 无需 Node.js（前端产物已嵌入包内 `src/flowdeck/static/`）
+
+### 方式 A：源码 editable 安装（开发与试点用）
+
+```bash
+# 在 FlowDeck 项目根目录（d:\py\FlowDeck）
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+uv pip install -e .
+# 没有 uv 时可换：pip install -e . -i https://pypi.tuna.tsinghua.edu.cn/simple
+```
+
+editable 模式下改 `src/` 代码立即生效，无需重装。
+
+### 方式 B：安装 whl 包（分发给其他机器用）
+
+whl 是自包含的分发包（后端 + 已构建的前端 UI 全部打包在内，约 0.9 MB），目标机器**无需源码、无需 Node**：
+
+```bash
+# 1. 在开发机打包（FlowDeck 项目根目录，产物在 dist/ 下）
+uv build    # 产出 dist\flowdeck-0.1.0-py3-none-any.whl 与 .tar.gz
+
+# 2. 把 whl 拷到目标机器，任意目录执行
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install 路径\flowdeck-0.1.0-py3-none-any.whl -i https://pypi.tuna.tsinghua.edu.cn/simple
+```
+
+安装后即拥有后端 + Web UI + 调度器 + `flowdeck` 命令（见第 3 节）。打包流程细节（版本号、验证步骤）见 DEVELOPMENT.md 第 9 节。
+
+> 已验证：纯净 venv 安装 whl 后 `flowdeck` 一键启动，health 接口与 Web UI 首页均正常——开箱即用闭环成立。
+
+## 3. 5 分钟上手
+
+### 一键启动（安装后即有的 `flowdeck` 命令）
+
+```bash
+flowdeck                     # 默认 127.0.0.1:8655
+flowdeck --host 0.0.0.0 --port 9000    # 自定义监听地址与端口
+```
+
+启动后浏览器访问 **http://127.0.0.1:8655**（交互式 API 文档见 http://127.0.0.1:8655/docs）。
+
+**注意定位**：`flowdeck` 命令只启动「控制台 + 调度器」，**不加载任何业务流水线**（没有 pipeline 注册代码可 import）。它适合：验证安装是否成功、作为纯控制台查看历史运行数据、管理通知规则。**要跑自己的业务流水线，必须用下面带注册代码的入口方式。**
+
+### 跑 demo（了解 FlowDeck 全部能力）
+
+```bash
+# 在 FlowDeck 项目根目录
+.venv\Scripts\python.exe example\demo_app.py
+```
+
+demo 注册了 5 个流水线，覆盖全部典型用法：
+
+| 流水线 | 触发方式 | 演示内容 |
+|---|---|---|
+| demo_heartbeat | 每 30 秒 | 多级别日志、任务输出数据 |
+| demo_report | 每天 08:00 | pydantic 参数表单、手动带参运行 |
+| demo_etl | 纯手动 | 三任务链（抽取→转换→加载）、上游输出流向下游 |
+| demo_flaky | 纯手动 | 约 50% 概率失败（失败告警/重试演示） |
+| demo_timeout | 纯手动 | sleep 60 秒 + 超时 1 秒（超时中断演示） |
+
+页面总览：左侧边栏四个入口——**总览 / 流水线 / 通知规则 / 设置**；顶栏为当前页标题与主题切换按钮。
+
+## 4. 把 FlowDeck 接入自己的项目
+
+最小示例（可直接参考 `example/demo_app.py`）：
+
+```python
+from apscheduler.triggers.cron import CronTrigger
+from flowdeck import Trigger, get_logger, register_pipeline, task
+
+
+@task
+async def my_job():
+    logger = get_logger()   # 任务函数内调用，自动写入本次运行的日志
+    logger.info("开始干活")
+    return {"ok": True}     # 返回值自动落盘为任务输出，UI 可查看
+
+
+register_pipeline(
+    id="my_pipeline",
+    tasks=[my_job],                          # 多任务按顺序执行，上游返回值传给下游
+    triggers=[Trigger(id="daily", schedule=CronTrigger(hour=8))],  # 省略则纯手动
+)
+```
+
+常用参数：
+
+| 参数 | 说明 |
+|---|---|
+| `id` | 流水线唯一标识（重复注册幂等跳过） |
+| `tasks` | 任务列表，顺序执行；下游任务声明位置参数即可接收上游输出 |
+| `params` | pydantic BaseModel 类，声明后 UI/API 手动运行可传参（定时运行用默认值） |
+| `triggers` | `Trigger(id=..., name=..., schedule=CronTrigger/IntervalTrigger(...))` 列表 |
+| `timeout_seconds` | FlowDeck 扩展：单次运行超时秒数，超时标记失败并发 timeout 事件 |
+| `Trigger(paused=True)` | 代码级暂停：该触发器完全不进调度器 |
+
+启动方式（uvicorn factory）：
+
+```python
+# app.py 末尾
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("flowdeck:get_app", host="127.0.0.1", port=8655, factory=True)
+```
+
+关键点：只要 `import` 到注册代码的模块被加载（如上例顶层注册），`flowdeck:get_app` 启动时会自动挂好调度器、数据库与 Web UI。
+
+> **为什么业务项目不用 `flowdeck` 命令启动？** 命令行入口无法加载你的注册代码（它不知道你的模块在哪）。带流水线的项目一律以「自己的 python 脚本」为启动入口（如 `python app.py`、`python app_flowdeck_pilot.py`）；`flowdeck` 命令留给纯控制台场景（见第 3 节）。
+
+## 5. 配置参考
+
+配置加载优先级：**init 参数 > 环境变量（`FLOWDECK_` 前缀）> yaml 配置文件 > 默认值**。
+
+yaml 文件路径：环境变量 `FLOWDECK_CONFIG` 指定，默认 `./flowdeck.config.yaml`（相对启动目录）；文件不存在时静默使用默认值。模板见 `flowdeck.config.example.yaml`。
+
+| 字段 | 默认值 | 说明 | 环境变量 |
+|---|---|---|---|
+| `database_url` | `sqlite:///./data/flowdeck.db` | SQLAlchemy 连接串（相对启动目录） | `FLOWDECK_DATABASE_URL` |
+| `frontend_url` | `http://127.0.0.1:8655` | 前端地址（预留字段，当前版本后端未实际使用） | `FLOWDECK_FRONTEND_URL` |
+| `allowed_origins` | `[]` | CORS 允许来源列表；前端 dev 模式需加 `http://localhost:5173` | `FLOWDECK_ALLOWED_ORIGINS`（JSON 数组） |
+| `storage_dir` | `.flowdeck` | 运行产物目录（日志 JSONL、任务输出 JSON） | `FLOWDECK_STORAGE_DIR` |
+| `retention_days` | `90` | 数据保留天数；每日 01:00 自动清理过期 runs 与文件产物；`0` 或负数 = 不清理 | `FLOWDECK_RETENTION_DAYS` |
+| `auth` | 不配置 | Basic Auth（见下）；不配置即不启用 | `FLOWDECK_AUTH`（JSON 对象） |
+| `notifications` | `[]` | yaml 声明的通知规则（UI 中只读，见第 8 节） | `FLOWDECK_NOTIFICATIONS`（JSON 数组） |
+
+> 复杂字段（列表/对象）建议直接写 yaml，环境变量方式需传 JSON 文本，以 `config.py` 为准。
+
+**开启 Basic Auth**（公网/局域网暴露时建议启用）：
+
+```yaml
+# flowdeck.config.yaml
+auth:
+  username: admin
+  password: "换成你自己的密码"
+```
+
+启用后所有 `/api/*` 端点要求认证（`/api/health` 与 WebSocket 除外）。浏览器首次访问受保护数据时，前端会弹出一个原生认证小窗口，登录成功后自动刷新页面。
+
+## 6. Web UI 使用指南
+
+侧边栏导航：**总览 / 流水线 / 通知规则 / 设置**。
+
+### 6.1 总览（仪表盘，路由 `/`）
+
+- 顶部 4 张统计卡：**今日运行 / 今日成功率 / 运行中 / 近 7 天**（含成功、失败、跳过分类计数）
+- **失败榜**：最近 10 条失败运行，点击流水线名或 Run 号可跳转详情；无失败时显示绿色安抚文案
+- **未来 24h 执行时间线**：按时间排序的即将运行计划，1 小时内的条目琥珀色高亮
+- 页面每 30 秒自动刷新（切到后台标签页时暂停，回到前台立即补刷）
+
+### 6.2 流水线列表（路由 `/pipelines`）
+
+- 顶部**搜索框**按 id/名称实时过滤；旁边状态 chips：**全部 / 运行中 / 已暂停**
+- **批量操作**：首列勾选框支持单选/多选/表头全选；勾选后列表顶部浮出操作条——**批量恢复 / 批量暂停 / 清除选择**，并显示已选数量
+- 每行显示：描述、状态、最近运行、下次执行、触发器摘要；**暂停的行在状态列显示「暂停至 {时间}」徽标**（设置了定时恢复时）
+- 行尾操作按钮：
+  - **立即运行**：无参数的流水线直接触发并跳转运行详情页；有参数的跳到详情页填表单
+  - **暂停 / 恢复**：点暂停弹对话框，两种模式——**一直暂停**（需手动恢复）/ **暂停至指定时间**（到时后下一次定时触发自动恢复执行）；批量暂停同样走该对话框，可统一设定恢复时间；恢复按钮直接生效
+- 点击行任意位置进入流水线详情页
+
+### 6.3 流水线详情（路由 `/pipelines/{id}`）
+
+- 头部操作组：**立即运行**（有参数时弹出参数表单弹窗，按 pydantic 校验后提交）、**暂停/恢复**、**查看统计**链接
+- **任务列表**：展示每个任务的 id/名称/描述
+- **触发器区**：每个触发器一行，点击展开**未来执行计划**（未来 5 次触发时间）；行内有**禁用/启用**按钮（带确认弹窗），只关单个触发器不动整条流水线
+- **运行历史表**：状态筛选下拉（全部/成功/失败/…）、上一页/下一页（每页 15 条）、30 秒自动刷新；点击行进运行详情
+
+### 6.4 运行详情（路由 `/runs/{runId}`）
+
+- 头部：状态徽标、耗时、开始/结束时间、触发来源徽标（**scheduled=定时，api=手动**）、输入参数折叠块
+- 失败时显示醒目错误块，可展开完整 traceback
+- **任务进度列表**：每个任务的耗时与状态，点击展开该任务的**输出数据**（JSON 美化展示）
+- **日志终端**：先拉全量日志，运行中通过 WebSocket 实时追加新行，运行结束自动收尾；头部有错误/警告计数
+- 右上**重新运行**按钮：用原参数再触发一次，跳转新 run
+
+### 6.5 运行统计（路由 `/pipelines/{id}/stats`）
+
+- 头部周期切换：**30 / 90 / 365 天**
+- 汇总指标卡：总运行、成功率、平均耗时、最大耗时
+- **时长趋势折线图**（成功/失败分色散点）、**状态分布环形图**（ECharts）
+- **日历热力图**：按天着色运行量，点击某日展开当日运行明细列表
+
+### 6.6 通知规则（路由 `/notifications`）
+
+- 表格列：事件标签（失败/成功/超时/未按计划）、匹配流水线、Webhook、模板、**启用开关**、来源徽标、操作
+- **来源=yaml** 的规则带只读提示「来自 flowdeck.config.yaml，请在配置文件中修改」，UI 不可改删
+- 右上**新建规则**按钮；编辑/删除在每行操作列，删除有确认弹窗
+
+### 6.7 设置（路由 `/settings`）
+
+共 7 个分区，除「配置说明/关于」外所有修改立即生效并持久化：
+
+- **外观模式**：两张大预览卡，点击切换**暗色控制室**（默认）/ **浅色工作日**（存浏览器）
+- **界面语言**：**中文**（默认）/ **English**，切换即生效无需刷新（存浏览器）
+- **时间显示**：**服务器本地**（默认，显示服务器时区标签）/ **UTC** / **跟随浏览器**；纯显示层换算，存储语义不变；选择**存数据库**（换浏览器不丢）
+- **数据管理**：
+  - **数据保留天数**：在线修改（存数据库，立即生效、重启保持，优先级高于 yaml/env 默认值）；设 0 关闭自动清理
+  - **存储占用**：日志文件 / 运行数据 / 合计的体积与文件数、数据库运行记录总数、超过保留期待清理条数
+  - **删除 N 天前数据**：手输天数执行一次清理（DB 与文件同步删，不受保留策略开关影响）
+  - **清空全部数据**：初始化用——删除全部运行记录、日志与任务输出（含未过期数据），二次确认后执行，不可恢复
+- **运行时信息**：后端版本、健康状态、服务器时区、API 基址（来自 `/api/health`）
+- **配置说明**：`flowdeck.config.yaml` 与 `FLOWDECK_*` 环境变量的静态说明
+- **关于 FlowDeck**：一句话定位与技术栈
+
+## 7. HTTP API 速查
+
+交互式文档：http://127.0.0.1:8655/docs（Swagger UI）。所有业务端点在 `/api` 前缀下；启用 Basic Auth 后需携带凭证（`curl -u <用户名>:<密码>`）。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/health` | 健康检查，返回版本与服务器时区（免认证） |
+| GET | `/api/pipelines` | 流水线列表（含暂停状态/恢复时间、下次执行、最近运行） |
+| GET | `/api/pipelines/{id}` | 详情：tasks、params_schema（JSON Schema） |
+| POST | `/api/pipelines/{id}/run` | 手动运行，body `{"params": {...}}`，返回 `{"run_id": n}` |
+| GET | `/api/pipelines/{id}/next-runs?count=5` | 每个触发器未来触发时间（count 1–100） |
+| POST | `/api/pipelines/{id}/pause` | 暂停调度；body 可选 `{"resume_at": "YYYY-MM-DD HH:MM"}` 定时自动恢复，返回 `{"paused": true, "resume_at": ...}` |
+| POST | `/api/pipelines/{id}/resume` | 恢复调度，返回 `{"paused": false, "resume_at": null}` |
+| POST | `/api/pipelines/batch-pause` | 批量暂停，body `{"ids": [...], "resume_at": 可选}`，返回 `{"updated": n}` |
+| POST | `/api/pipelines/batch-resume` | 批量恢复，body `{"ids": [...]}`，返回 `{"updated": n}` |
+| POST | `/api/pipelines/{id}/triggers/{tid}/disable` | 禁用单个触发器 |
+| POST | `/api/pipelines/{id}/triggers/{tid}/enable` | 启用单个触发器 |
+| GET | `/api/pipelines/{id}/stats?days=90` | 按日聚合统计 + 最近 200 条 run（days 1–3650） |
+| GET | `/api/runs?pipeline_id=&status=&page=1&page_size=20` | 运行列表（page_size ≤ 200） |
+| GET | `/api/runs/{run_id}` | 运行详情：task_runs、input_params、error |
+| GET | `/api/runs/{run_id}/logs` | 运行日志 JSONL（text/plain） |
+| GET | `/api/runs/{run_id}/data/{task_id}` | 单任务输出数据（JSON） |
+| GET | `/api/dashboard/summary` | 今日/近 7 天汇总、最近失败、未来 24h 计划 |
+| GET / POST | `/api/notifications` | 通知规则列表 / 新建（UI 规则存 DB） |
+| PUT / DELETE | `/api/notifications/{id}` | 修改 / 删除（yaml 来源的规则返回 400） |
+| GET | `/api/system/storage` | 存储占用（日志/数据/合计）、运行记录统计、当前保留策略 |
+| POST | `/api/system/cleanup` | 删除 N 天前数据；body `{days}`（>=1 按天数 / 0 全量清空 / 缺省按保留期），返回删除统计 |
+| GET / PUT | `/api/system/settings` | 读取 / 修改 `retention_days` 与 `display_tz`（均存 DB，立即生效、重启保持） |
+| WS | `/api/ws/logs/{run_id}` | 实时日志流（免认证） |
+
+curl 示例（Windows PowerShell 下请用 `curl.exe`，`curl` 是别名）：
+
+```bash
+# 列出全部流水线
+curl.exe http://127.0.0.1:8655/api/pipelines
+
+# 手动运行（无参数）
+curl.exe -X POST http://127.0.0.1:8655/api/pipelines/demo_etl/run ^
+  -H "Content-Type: application/json" -d "{\"params\": null}"
+
+# 手动运行（带参数，非法参数返回 422 且不产生 run）
+curl.exe -X POST http://127.0.0.1:8655/api/pipelines/demo_report/run ^
+  -H "Content-Type: application/json" -d "{\"params\": {\"days\": 3}}"
+
+# 暂停 / 恢复
+curl.exe -X POST http://127.0.0.1:8655/api/pipelines/demo_heartbeat/pause
+curl.exe -X POST http://127.0.0.1:8655/api/pipelines/demo_heartbeat/resume
+
+# 查看某次运行的日志（JSONL 文本）
+curl.exe http://127.0.0.1:8655/api/runs/1/logs
+```
+
+WebSocket 日志流：连接 `ws://127.0.0.1:8655/api/ws/logs/{run_id}`，服务端逐行推送 JSON 日志行；客户端发任意文本作心跳保活。浏览器控制台可快速验证：
+
+```javascript
+const ws = new WebSocket("ws://127.0.0.1:8655/api/ws/logs/1");
+ws.onmessage = (e) => console.log(JSON.parse(e.data));
+setInterval(() => ws.send("ping"), 25000);
+```
+
+## 8. 通知配置实战
+
+通知规则两条来源：**yaml 声明**（`flowdeck.config.yaml` 的 `notifications:`，UI 只读）与 **UI 创建**（存数据库，可增删改）。两类规则同时生效、合并匹配。
+
+规则字段：
+
+| 字段 | 说明 |
+|---|---|
+| `name` | 规则名称 |
+| `events` | 事件列表：`failed`（失败）/ `succeeded`（成功）/ `timeout`（超时）/ `missed`（漏跑） |
+| `pipeline_pattern` | pipeline id 的正则（fullmatch），空字符串 = 匹配全部 |
+| `webhook_url` | 接收端地址（POST JSON） |
+| `template` | `json`（通用）/ `wecom_text`（企微文本）/ `wecom_markdown`（企微 Markdown） |
+| `mentioned_list` | 可选，@ 成员名单（仅企微模板生效）：`["@all", "userid"]`，`@all` 全员；`wecom_text` 走 mentioned_list 参数、`wecom_markdown` 内联 `<@userid>` |
+| `enabled` | 启用开关 |
+
+四种事件的触发时机：
+
+- `failed`：run 以失败结束（含任务异常）
+- `timeout`：超过 `timeout_seconds` 被中断（与 failed 独立的事件，run 状态仍是 failed）
+- `succeeded`：run 成功结束
+- `missed`：每小时巡检（第 10 分钟）发现过去 65 分钟窗口内「预期触发数 > 实际运行数」
+
+企业微信群机器人接入示例（webhook key 用你自己的，**不要把真实 key 提交进公开仓库**）：
+
+```yaml
+# flowdeck.config.yaml
+notifications:
+  - name: 失败告警
+    events: [failed, timeout, missed]
+    pipeline_pattern: ""        # 全部流水线；也可写 "demo_.*" 只匹配部分
+    webhook_url: https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<你的机器人key>
+    template: wecom_markdown
+
+  - name: 每日成功汇报
+    events: [succeeded]
+    pipeline_pattern: "demo_report"
+    webhook_url: https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<你的机器人key>
+    template: wecom_text
+```
+
+说明：
+
+- 发送为 fire-and-forget：投递失败只记服务端 warning 日志，绝不影响任务执行
+- 企微消息体有长度限制，模板已将错误摘要截断为最后一行异常信息（约 200 字符），无需自行截断
+- yaml 规则修改后需重启服务生效；UI 规则即时生效
+
+## 9. 暂停与禁用的正确理解
+
+两级开关 + 一条铁律：
+
+| 操作 | 范围 | 生效方式 |
+|---|---|---|
+| 流水线**暂停**（列表页/详情页按钮，或 pause API） | 该流水线全部触发器 | 定时触发的 run 记为 **SKIPPED**（错误信息注明 "pipeline paused by UI"）；若设置了自动恢复时间，到点后**下一次定时触发不再拦截、照常执行**（无需手动恢复） |
+| 触发器**禁用**（详情页触发器行按钮） | 单个触发器 | 定时触发的 run 记为 **SKIPPED**（"trigger disabled by UI"） |
+| 代码级 `Trigger(paused=True)` | 单个触发器 | 完全不进调度器，连 SKIPPED 记录也没有 |
+
+必须理解的三点：
+
+1. **SKIPPED 是留痕设计**：job 照常触发、照常写运行记录，只是不执行任务——每次被拦截的调度都有迹可查，统计不缺数
+2. **手动触发不受任何暂停影响**：UI「立即运行」/ POST run API 走独立通道（reason=api），暂停状态下也能跑——这是给「暂停定时、手动验证」场景用的
+3. **重启保持**：暂停/禁用状态（含自动恢复时间 resume_at）持久化在 SQLite 的 `job_overrides` 表，服务重启后自动恢复
+
+与业务层 `pause_until` 的配合（TotalScheduled 试点即此模式）：框架层负责「暂停期间不漏执行、留痕可审计」；业务任务内部可再检查自己的暂停窗口（如数据库里的 pause_until 字段）决定是否真正干活，双层互不冲突。
+
+## 10. 数据与存储
+
+默认目录布局（相对服务启动目录）：
+
+```text
+data/
+└── flowdeck.db          # SQLite：pipeline_runs / task_runs / job_overrides / notification_rules
+.flowdeck/
+├── logs/
+│   └── run_42.jsonl     # 每次运行一个 JSON 行日志文件（UTF-8）
+└── data/
+    └── run_42/
+        └── my_task.json # 每个任务的输出数据（JSON 落盘）
+```
+
+- 数据库位置由 `database_url` 控制，产物目录由 `storage_dir` 控制，二者均可通过环境变量重定向（验证脚本即用此机制隔离测试数据）
+- 日志行结构：`{"level", "message", "loggerName", "timestamp", "pipeline", "task", "run_id"}`，时间戳为本地时区带偏移后缀（如 `2026-10-15T08:00:00.123+08:00`）
+- **自动清理**：每日 01:00 系统任务删除超过 `retention_days` 的 runs（连日志与输出文件一起删）；`retention_days: 0` 关闭清理；**设置页可在线修改该值**（存 DB `app_settings` 表，立即生效、重启保持，优先级高于 yaml/env 默认值）
+- **立即清理**：设置页或 `POST /api/system/cleanup` 随时可执行一次清理；除按保留期删除外，还会**清扫孤儿文件**——数据库已无对应 run 记录但磁盘上残留的日志/数据文件（如手工删库后的残留），保证磁盘不会只进不出
+
+## 11. 生产部署运维
+
+```bash
+# 生产启动示例（FlowDeck venv 激活后）
+uvicorn flowdeck:get_app --factory --host 127.0.0.1 --port 8655
+# 等价简化：flowdeck --host 127.0.0.1 --port 8655（纯控制台，无业务流水线时用）
+# 有业务流水线时：python 你的入口.py（入口内含 uvicorn.run，参考第 4 节）
+```
+
+- 对外暴露建议：绑 127.0.0.1 + Nginx/Caddy 反向代理 + HTTPS；或直接绑内网地址并开启 Basic Auth
+- **Windows 服务化**：用 NSSM 把上面的 uvicorn 命令注册为服务（开机自启、崩溃拉起）；轻量替代是任务计划程序「登录时启动」一个启动脚本
+- **升级流程**：`git pull` → `uv pip install -e .`（依赖有变时）→ 重启服务。数据库无迁移框架，模型变更以 `create_all` 幂等建表，只加列不改列
+- **数据备份点**：`data/`（SQLite 库）、`.flowdeck/`（日志与输出）、`flowdeck.config.yaml`（配置与 yaml 通知规则）。冷备直接拷文件即可（SQLite 单文件；建议停服或低峰期拷贝）
+- 健康监控：`GET /api/health` 返回 `{"status": "ok", "version": "..."}`，可接入外部拨测
+
+## 12. TotalScheduled 试点接入
+
+试点入口：`d:\py\TotalScheduled\app_flowdeck_pilot.py`（生产 plombery 服务不动，业务代码零改动）。
+
+```bash
+# 在 d:\py\TotalScheduled 目录下
+.venv\Scripts\python.exe app_flowdeck_pilot.py
+# 然后访问 http://127.0.0.1:8656
+```
+
+原理与安全设计：
+
+- **sys.modules 别名 shim**：把 `plombery` 等 5 个模块名指向 flowdeck 对应模块，`import app` 的注册逻辑原样复用（12 个 dict pipeline + 3 个 sql_jobs）
+- **数据完全隔离**：试点库 `data/flowdeck_pilot.db` + 产物目录 `.flowdeck_pilot/`，不触碰 plombery 既有数据
+- **安全闸**：启动前把所有带定时触发器的 pipeline 写入试点库 `job_overrides` 暂停——试点窗口内不会真实执行任何业务任务（尤其 SQL 任务连生产库）；手动触发（reason=api）不受暂停影响，可安全点按验证
+
+试点清理：停服后删除 `data/flowdeck_pilot.db` 与 `.flowdeck_pilot/` 目录即可，不留任何残留。
+
+生产切换建议步骤：
+
+1. 试点期用 8656 端口充分验证：流水线注册完整性、手动运行、日志、参数表单、通知送达
+2. 选低峰窗口，停 plombery 服务
+3. 决定数据策略：直接启用新库（历史 runs 不迁移），或先跑一段双写观察
+4. 将启动命令切到 `uvicorn flowdeck:get_app --factory ...`（或把 shim 思路转为正式依赖：业务代码 `import plombery` 处逐步改为 `import flowdeck`）
+5. 观察一至两个完整调度周期（含 missed 巡检与通知），确认后下线旧服务
+
+## 13. 故障排查 FAQ
+
+**端口占用起不来**
+`[Errno 10048] address already in use` 类报错：8655 已被占用。`netstat -ano | findstr 8655` 找到 PID，确认可杀则 `taskkill /PID <pid> /F`；或换端口启动。
+
+**UI 刷新 404**
+FlowDeck 自带 SPA fallback，正常不会出现。若你把 `static/` 拿到自建静态服务器托管，需配置「未命中文件回退 index.html」；`/api/...` 路径 404 属预期（API 前缀不参与 SPA 回退）。
+
+**通知没收到排查链路**
+按序检查：① 规则 `enabled` 是否开启、`events` 是否包含目标事件；② `pipeline_pattern` 是否 fullmatch 到 pipeline id（正则写错会整条跳过并记服务端日志）；③ 直接 curl 该 webhook_url POST 模板 payload，确认接收端可达；④ 看服务端日志有无 `Failed to send notification` / `Notification webhook ... returned HTTP ...` warning；⑤ yaml 规则改完是否忘了重启。
+
+**日志时区**
+FlowDeck 全链路本地时区：日志时间戳带 `+08:00` 偏移后缀，数据库存 naive 本地时间。导出数据做跨时区处理时请自行换算，不要按 UTC 解读。前端「设置 → 时间显示」可把界面展示切换为 UTC 或跟随浏览器（纯显示层，不改存储）。
+
+**WebSocket 日志握手 404**
+运行详情实时日志连不上、uvicorn 日志出现 `No supported WebSocket library detected`：venv 缺 WebSocket 协议库，uvicorn 把握手当普通 HTTP 处理（落到 SPA 回退返回 404）。执行 `uv pip install "websockets>=12.0"`；0.2.0 起 pyproject 已显式声明该依赖，干净环境安装 whl 不会遇到。
+
+**run 卡在 running**
+进程被强杀/断电时来不及写终态，库里会遗留 running 记录（重启不会补写）。确认进程与日志后可忽略——统计口径按实际落库状态计算，遗留记录会随 retention 清理。
+
+**依赖安装网络问题**
+项目 pyproject 已配置清华 PyPI 镜像（uv 默认走该源）。pip 用户手动加 `-i https://pypi.tuna.tsinghua.edu.cn/simple`（镜像地址以 pyproject.toml 的 `[[tool.uv.index]]` 为准）。
