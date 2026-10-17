@@ -7,6 +7,7 @@
    ============================================================ */
 
 import type {
+  BackfillResult,
   CleanupResult,
   DashboardSummary,
   HealthInfo,
@@ -18,17 +19,24 @@ import type {
   PipelineListItem,
   PipelinePausedResult,
   PipelineStats,
+  RerunResult,
   Run,
   RunDetail,
   RunPipelineInput,
   RunPipelineResult,
   RunsPage,
   RunsQuery,
+  ScheduleExceptionInput,
+  ScheduleExceptionItem,
   StorageStats,
   SystemSettings,
+  SystemSettingsUpdate,
   TaskRun,
   TriggerDisabledResult,
   TriggerNextRuns,
+  UiPipeline,
+  UiPipelineInput,
+  UiPreviewResult,
 } from './types'
 
 const API_BASE = '/api'
@@ -316,6 +324,14 @@ export function getTaskData(
   )
 }
 
+/** 重跑 / 断点续跑：服务端复用原 run 的参数快照（source_run_id 追溯） */
+export function rerunRun(runId: number | string, options: { resume?: boolean } = {}): Promise<RerunResult> {
+  return request<RerunResult>(`/runs/${encodeURIComponent(String(runId))}/rerun`, {
+    method: 'POST',
+    body: { resume: options.resume ?? false },
+  })
+}
+
 /** 解析 JSONL 文本（兼容空行/尾随换行/多行合并推送） */
 export function parseJsonl(text: string): LogLine[] {
   const lines: LogLine[] = []
@@ -374,11 +390,84 @@ export function openLogStream(
   }
 }
 
+/* ---------------- UI Pipelines（界面定义的 SQL/存储过程任务） ---------------- */
+
+export function getUiPipelines(signal?: AbortSignal): Promise<{ items: UiPipeline[] }> {
+  return request<{ items: UiPipeline[] }>('/ui-pipelines', { signal })
+}
+
+/** 数据源名称列表（连接串/凭证不出配置文件） */
+export function getUiDatasources(signal?: AbortSignal): Promise<{ datasources: string[] }> {
+  return request<{ datasources: string[] }>('/ui-pipelines/datasources', { signal })
+}
+
+/** 预览时间变量渲染结果（不连数据库、不执行） */
+export function previewUiSql(body: {
+  task_type: 'sql' | 'procedure'
+  sql_text: string
+  params?: Record<string, unknown> | null
+  var_overrides?: Record<string, string> | null
+}): Promise<UiPreviewResult> {
+  return request<UiPreviewResult>('/ui-pipelines/preview', { method: 'POST', body })
+}
+
+export function createUiPipeline(input: UiPipelineInput): Promise<UiPipeline> {
+  return request<UiPipeline>('/ui-pipelines', { method: 'POST', body: input })
+}
+
+export function updateUiPipeline(id: string, input: UiPipelineInput): Promise<UiPipeline> {
+  return request<UiPipeline>(`/ui-pipelines/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: input,
+  })
+}
+
+export function deleteUiPipeline(id: string): Promise<{ deleted: string }> {
+  return request<{ deleted: string }>(`/ui-pipelines/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  })
+}
+
+/** 补数/回填：对日期区间逐日执行（每日覆盖 data_date 变量），串行后台执行 */
+export function backfillUiPipeline(id: string, startDate: string, endDate: string): Promise<BackfillResult> {
+  return request<BackfillResult>(`/ui-pipelines/${encodeURIComponent(id)}/backfill`, {
+    method: 'POST',
+    body: { start_date: startDate, end_date: endDate },
+  })
+}
+
 /* ---------------- Dashboard ---------------- */
 
 export function getDashboardSummary(signal?: AbortSignal): Promise<DashboardSummary> {
   return request<DashboardSummary>('/dashboard/summary', { signal })
 }
+
+/* ---------------- Schedule Exceptions（停机日历） ---------------- */
+
+export function getScheduleExceptions(signal?: AbortSignal): Promise<{ items: ScheduleExceptionItem[] }> {
+  return request<{ items: ScheduleExceptionItem[] }>('/schedule-exceptions', { signal })
+}
+
+export function createScheduleException(input: ScheduleExceptionInput): Promise<ScheduleExceptionItem> {
+  return request<ScheduleExceptionItem>('/schedule-exceptions', { method: 'POST', body: input })
+}
+
+export function updateScheduleException(
+  id: number,
+  input: ScheduleExceptionInput,
+): Promise<ScheduleExceptionItem> {
+  return request<ScheduleExceptionItem>(`/schedule-exceptions/${encodeURIComponent(String(id))}`, {
+    method: 'PUT',
+    body: input,
+  })
+}
+
+export function deleteScheduleException(id: number): Promise<{ deleted: number }> {
+  return request<{ deleted: number }>(`/schedule-exceptions/${encodeURIComponent(String(id))}`, {
+    method: 'DELETE',
+  })
+}
+
 
 /* ---------------- Notifications ---------------- */
 
@@ -434,9 +523,7 @@ export function getSystemSettings(signal?: AbortSignal): Promise<SystemSettings>
   return request<SystemSettings>('/system/settings', { signal })
 }
 
-export function updateSystemSettings(
-  body: { retention_days?: number; display_tz?: 'server' | 'utc' | 'browser' },
-): Promise<SystemSettings> {
+export function updateSystemSettings(body: SystemSettingsUpdate): Promise<SystemSettings> {
   return request<SystemSettings>('/system/settings', {
     method: 'PUT',
     body,

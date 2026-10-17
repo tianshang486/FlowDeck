@@ -34,6 +34,18 @@ const routes: RouteRecordRaw[] = [
     meta: { titleKey: 'routes.runDetail', sectionKey: 'routes.pipelines' },
   },
   {
+    path: '/ui-tasks',
+    name: 'ui-tasks',
+    component: () => import('../views/UiPipelinesView.vue'),
+    meta: { titleKey: 'routes.uiTasks' },
+  },
+  {
+    path: '/schedule-exceptions',
+    name: 'schedule-exceptions',
+    component: () => import('../views/ScheduleExceptionsView.vue'),
+    meta: { titleKey: 'routes.scheduleExceptions' },
+  },
+  {
     path: '/notifications',
     name: 'notifications',
     component: () => import('../views/NotificationsView.vue'),

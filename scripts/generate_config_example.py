@@ -28,26 +28,31 @@ COMMENTS: dict[str, list[str]] = {
     "database_url": [
         "# SQLite 数据库（pipeline_runs / task_runs / job_overrides / notification_rules）",
     ],
-    "frontend_url": [
-        "# 前端访问地址（用于展示与 CORS）",
-    ],
     "allowed_origins": [
         "# 允许跨域来源（开发时 vite dev server 可加 http://localhost:5173）",
+        "# 设置页「服务配置」可在线修改并存 DB（重启后生效）",
     ],
     "storage_dir": [
-        "# 运行数据存储目录（运行日志 JSONL、任务输出 JSON）",
+        "# 运行数据存储目录（运行日志 JSONL、任务输出 JSON；启动级配置，仅此处可改）",
     ],
     "retention_days": [
         "# 数据保留天数（自动清理过期 runs/日志/输出；0 = 不清理）",
+        "# 设置页「数据管理」可在线修改并存 DB，优先级高于此处的 yaml/env 值",
     ],
     "expected_utc_offset": [
         "# 调度时区防漂移：服务器实际 UTC 偏移与该值不符时，启动日志与 /api/health 显式告警",
+        "# 设置页「服务配置」可在线修改并存 DB，优先级高于此处的 yaml/env 值",
     ],
     "auth": [
         "# 可选 Basic Auth（不配置即不启用，开箱即用）",
+        "# 设置页「服务配置」可在线启停并存 DB，优先级高于此处的 yaml/env 值",
     ],
     "notifications": [
         "# 通知规则（示例：失败事件推送到企业微信机器人；也可在 UI 中管理）",
+    ],
+    "datasources": [
+        "# 数据库连接串表（名称 → pyodbc 连接串）：界面定义的 SQL/存储过程任务按名称引用",
+        "# 凭证只在此处维护，任务定义（存 DB）只保存名称",
     ],
 }
 
@@ -65,6 +70,10 @@ SAMPLES: dict[str, list[str]] = {
         '#     pipeline_pattern: ".*"',
         "#     webhook_url: https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxx",
         "#     template: wecom_markdown",
+    ],
+    "datasources": [
+        "# datasources:",
+        '#   报表库: "DRIVER={ODBC Driver 17 for SQL Server};SERVER=192.168.x.x;DATABASE=Report;UID=user;PWD=password;Connection Timeout=30"',
     ],
 }
 

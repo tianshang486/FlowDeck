@@ -58,7 +58,6 @@ class YamlConfigSettingsSource(PydanticBaseSettingsSource):
 
 class Settings(BaseSettings):
     database_url: str = "sqlite:///./data/flowdeck.db"
-    frontend_url: str = "http://127.0.0.1:8655"
     allowed_origins: List[str] = [
         "http://localhost:8655",
         "http://127.0.0.1:8655",
@@ -70,6 +69,11 @@ class Settings(BaseSettings):
     """调度时区防漂移：服务器实际 UTC 偏移与该值不符时，启动日志与 /api/health 显式告警。"""
     auth: Optional[AuthSettings] = None
     notifications: List[NotificationRuleSchema] = []
+    datasources: Dict[str, str] = {}
+    """数据库连接串表（名称 → pyodbc 连接串），UI SQL/存储过程任务按名称引用。
+
+    凭证只在配置文件（datasources 段）维护，DB 中的任务只存名称，不入库。
+    """
 
     model_config = SettingsConfigDict(
         env_prefix="FLOWDECK_",

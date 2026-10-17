@@ -356,8 +356,11 @@ async def missed_task():
     return {"ok": True}
 
 
-register_pipeline(id="e2e_missed", tasks=[missed_task],
-                  triggers=[Trigger(id="every4s", schedule=IntervalTrigger(seconds=4))])
+# T14 专用：服务侧保持手动（无触发器）。巡检现行判定为「first_run 基线 +
+# 窗口内零记录」，若服务侧持续触发会在窗口内产生新 run，破坏零记录判定；
+# 真实漏跑场景由 T14 在测试进程伪造基线 run + 注册 start_date 在窗口内的
+# 触发器来确定性制造。
+register_pipeline(id="e2e_missed", tasks=[missed_task])
 
 
 register_pipeline(id="e2e_dup", tasks=[manual_task],
@@ -1209,17 +1212,26 @@ def t14_missed_patrol(client):
 
     from flowdeck import Trigger, register_pipeline, task
     from flowdeck.database import repository
-    from flowdeck.database.models import PipelineRun, TaskRun
+    from flowdeck.database.models import PipelineRun
     from flowdeck.notifications.engine import run_missed_patrol
 
-    # 服务侧 e2e_missed 已产生真实 runs；从 DB 全部删除制造"应触发但无 run"
+    # 巡检现行判定：窗口起点 = max(巡检窗口起点, trigger 首次 run 时间)，
+    # 窗口内「零记录」才报 missed（first_run 为 None 的新 trigger 跳过）。
+    # 制造确定性漏跑场景：
+    #   ① 清掉可能存在的散落 run，伪造一条 70 分钟前的基线 run
+    #      （建立 first_run，模拟「触发器长期存在、早前正常过」）；
+    #   ② 服务侧 e2e_missed 已无触发器（见 APP_SOURCE），窗口内不会有新 run。
     with repository.SessionLocal() as db:
-        ids = [r.id for r in db.query(PipelineRun).filter_by(pipeline_id="e2e_missed").all()]
-        had_runs = len(ids)
-        db.query(TaskRun).filter(TaskRun.run_id.in_(ids)).delete(synchronize_session=False)
-        db.query(PipelineRun).filter_by(pipeline_id="e2e_missed").delete(synchronize_session=False)
+        db.query(PipelineRun).filter_by(pipeline_id="e2e_missed").delete(
+            synchronize_session=False
+        )
+        db.add(PipelineRun(
+            pipeline_id="e2e_missed", trigger_id="every4s",
+            status="succeeded",
+            start_time=datetime.now() - timedelta(minutes=70),
+        ))
         db.commit()
-    check("T14 已制造漏跑窗口（删除历史 runs）", had_runs >= 1, f"deleted={had_runs}")
+    check("T14 已伪造 70 分钟前基线 run（建立 first_run 基线）", True)
 
     # 测试进程注册同 id pipeline + start_date 在窗口内（模拟长期存在的触发器）
     @task

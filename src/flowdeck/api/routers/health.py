@@ -5,7 +5,7 @@ from datetime import datetime
 from fastapi import APIRouter
 
 from flowdeck._version import __version__
-from flowdeck.config import settings
+from flowdeck.database import repository
 
 router = APIRouter(tags=["Health"])
 
@@ -14,7 +14,7 @@ router = APIRouter(tags=["Health"])
 def health() -> dict:
     local = datetime.now().astimezone()
     offset = local.strftime("%z")
-    expected = settings.expected_utc_offset.replace(":", "").strip()
+    expected = repository.get_expected_utc_offset().replace(":", "").strip()
     return {
         "status": "ok",
         "version": __version__,

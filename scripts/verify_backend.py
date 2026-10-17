@@ -9,9 +9,16 @@
 3. pause_pipeline → 下一次触发 run=SKIPPED；resume 后恢复
 4. pydantic params pipeline：run_pipeline_now 传参成功 + 非法参数抛 ValueError（且不落库）
 5. timeout_seconds=0.2 的 sleep 任务 → run FAILED + timeout 事件
+5b. 任务级重试：默认 retries=0 不重试 / 显式重试至成功 / 重试耗尽记 FAILED
 6. 本地线程 http.server 捕获 webhook POST：failed 事件 payload
 7. 手动触发 reason=api 与定时 reason=scheduled 可区分
+8. 时间变量引擎：data_date=T-1 / overrides / 未知变量报错；SQL 渲染器：
+   存储过程脚本（XACT_ABORT + 参数字面量 + 引号转义）与 SQL 文本渲染
+9. UI 任务：DB CRUD、build/apply/remove 动态注册（免重启）、启动加载跳过停用
+10. 补数/回填 worker：逐日串行、reason=backfill、params 快照、不受暂停限制
+11. 断点续跑：断点前 SKIPPED 复用上游输出、source_run_id 追溯、非法断点失败
 附：run_missed_patrol 冒烟（延迟 import 无环）、list_rules 合并、get_next_run_times。
+附2. missed 巡检误报修复：新 trigger 无历史 run 不报 / 窗口内有 run 不报（coalesce 兼容）。
 
 使用独立的临时数据库与存储目录，不污染项目目录。
 """
@@ -361,6 +368,84 @@ async def main():
         json.dumps(timeout_payload, ensure_ascii=False)[:160] if timeout_payload else "",
     )
 
+    # ---- 5b) 任务级重试 ----
+    flaky_calls = {"n": 0}
+
+    @task(retries=2, retry_delay=0.1)
+    async def flaky_task():
+        flaky_calls["n"] += 1
+        if flaky_calls["n"] < 3:
+            raise RuntimeError("flaky-transient")
+        return {"attempts": flaky_calls["n"]}
+
+    p_retry = Pipeline(id="verify_retry", tasks=[flaky_task])
+    orchestrator.register_pipeline(p_retry)
+    r_run = orchestrator.run_pipeline_now(p_retry)
+    r_done = await wait_until(
+        lambda: find_run(
+            "verify_retry", lambda r: r.id == r_run.id and r.status == "succeeded"
+        ),
+        10,
+        "retry run SUCCEEDED",
+    )
+    check("5b. 前 2 次失败第 3 次成功：重试后 run=SUCCEEDED", r_done.status == "succeeded")
+    check("5b. 重试次数正确（共执行 3 次）", flaky_calls["n"] == 3, f"calls={flaky_calls['n']}")
+    check("5b. 成功后输出正常落盘", read_task_data(r_done.id, "flaky_task") == {"attempts": 3})
+    retry_log = get_logs_filename(r_done.id)
+    retry_text = retry_log.read_text(encoding="utf-8") if retry_log.is_file() else ""
+    check(
+        "5b. 重试过程写日志（attempt 1/3, retrying）",
+        "attempt 1/3" in retry_text and "retrying" in retry_text,
+    )
+
+    default_calls = {"n": 0}
+
+    @task
+    async def default_retry_task():
+        default_calls["n"] += 1
+        raise RuntimeError("no-retry-by-default")
+
+    p_retry_def = Pipeline(id="verify_retry_default", tasks=[default_retry_task])
+    orchestrator.register_pipeline(p_retry_def)
+    d_run = orchestrator.run_pipeline_now(p_retry_def)
+    d_done = await wait_until(
+        lambda: find_run(
+            "verify_retry_default",
+            lambda r: r.id == d_run.id and r.status == "failed",
+        ),
+        10,
+        "default no-retry run FAILED",
+    )
+    check(
+        "5b. 默认 retries=0：失败不重试（仅执行 1 次）",
+        d_done.status == "failed" and default_calls["n"] == 1,
+        f"calls={default_calls['n']}",
+    )
+
+    always_calls = {"n": 0}
+
+    @task(retries=1, retry_delay=0.05)
+    async def always_fail_task():
+        always_calls["n"] += 1
+        raise RuntimeError("always-fail")
+
+    p_retry2 = Pipeline(id="verify_retry_fail", tasks=[always_fail_task])
+    orchestrator.register_pipeline(p_retry2)
+    rf_run = orchestrator.run_pipeline_now(p_retry2)
+    rf_done = await wait_until(
+        lambda: find_run(
+            "verify_retry_fail", lambda r: r.id == rf_run.id and r.status == "failed"
+        ),
+        10,
+        "retry exhausted run FAILED",
+    )
+    check(
+        "5b. 重试耗尽 run=FAILED 且 error 为最后一次 traceback",
+        "always-fail" in (rf_done.error or ""),
+        f"error={(rf_done.error or '')[:120]}",
+    )
+    check("5b. 重试耗尽执行次数正确（共 2 次）", always_calls["n"] == 2, f"calls={always_calls['n']}")
+
     # ---- 6) 失败事件 webhook ----
     @task
     async def boom_task():
@@ -397,6 +482,327 @@ async def main():
         run.reason == "scheduled" and f_done.reason == "api" and done.reason == "api",
     )
 
+    # ---- 8) 时间变量引擎 + SQL 渲染器 ----
+    from typing import Optional  # noqa: F401  (供下方参数模型引用)
+
+    from flowdeck.tasks.sql_executor import build_procedure_script, render_task_sql
+    from flowdeck.tasks.timevars import build_time_vars, render_vars
+
+    vars_now = datetime(2026, 10, 16, 8, 30, 0)
+    vars_table = build_time_vars(now=vars_now)
+    check(
+        "8. build_time_vars：data_date=T-1 / today / now 格式正确",
+        vars_table["data_date"] == "2026-10-15"
+        and vars_table["today"] == "2026-10-16"
+        and vars_table["now"] == "2026-10-16 08:30:00",
+        str(vars_table),
+    )
+    check(
+        "8. overrides 覆盖 data_date（补数语义）",
+        build_time_vars({"data_date": "2026-01-01"}, now=vars_now)["data_date"]
+        == "2026-01-01",
+    )
+    try:
+        build_time_vars({"bizdate": "x"}, now=vars_now)
+        check("8. build_time_vars 未知变量抛 ValueError", False, "未抛出")
+    except ValueError as exc:
+        check(
+            "8. build_time_vars 未知变量抛 ValueError（列出可用变量）",
+            "bizdate" in str(exc) and "data_date" in str(exc),
+            str(exc)[:100],
+        )
+
+    check(
+        "8. render_vars 替换 ${data_date}",
+        render_vars("WHERE d = '${data_date}'", {"data_date": "2026-10-15"})
+        == "WHERE d = '2026-10-15'",
+    )
+    try:
+        render_vars("${nope}", {"data_date": "x"})
+        check("8. render_vars 未知变量抛 ValueError", False, "未抛出")
+    except ValueError:
+        check("8. render_vars 未知变量抛 ValueError", True)
+
+    proc_script = build_procedure_script(
+        "dbo.usp_x", {"数据日期": "2026-10-15", "n": 3}
+    )
+    check(
+        "8. 存储过程脚本：XACT_ABORT + 参数字面量 + 返回值捕获",
+        "SET XACT_ABORT ON;" in proc_script
+        and "EXEC @result = dbo.usp_x @数据日期 = N'2026-10-15', @n = 3;" in proc_script
+        and "SELECT @result AS result;" in proc_script,
+        proc_script,
+    )
+    check(
+        "8. 参数引号转义（O'Brien → O''Brien）",
+        "N'O''Brien'" in build_procedure_script("dbo.p", {"s": "O'Brien"}),
+    )
+    sp_script, sp_params = render_task_sql(
+        "procedure", "dbo.usp_x", {"数据日期": "${data_date}"}, {"data_date": "2026-10-05"}
+    )
+    check(
+        "8. procedure 渲染：参数值替换、过程名不动、返回渲染后参数",
+        "@数据日期 = N'2026-10-05'" in sp_script
+        and "dbo.usp_x" in sp_script
+        and sp_params["数据日期"] == "2026-10-05",
+        sp_script,
+    )
+    sql_script, _ = render_task_sql(
+        "sql", "DELETE t WHERE d='${data_date}'", None, {"data_date": "2026-10-05"}
+    )
+    check("8. sql 脚本文本渲染", sql_script == "DELETE t WHERE d='2026-10-05'", sql_script)
+
+    # ---- 9) UI 任务：CRUD + 动态注册/注销 + 启动加载 ----
+    from flowdeck.config import settings
+    from flowdeck.tasks.ui_registry import (
+        apply_ui_pipeline,
+        build_ui_pipeline,
+        load_ui_pipelines,
+        remove_ui_pipeline,
+    )
+
+    settings.datasources["verify_ds"] = "mssql://verify/fake"
+    ui_row = repository.create_ui_pipeline(
+        {
+            "id": "ui_verify",
+            "name": "UI 验证任务",
+            "description": None,
+            "task_type": "procedure",
+            "sql_text": "dbo.usp_verify",
+            "params_json": json.dumps({"数据日期": "${data_date}"}),
+            "datasource": "verify_ds",
+            "cron": "0 7 * * *\n30 12 * * *",
+            "timeout_seconds": None,
+            "retries": 0,
+            "retry_delay": 0.0,
+            "enabled": True,
+        }
+    )
+    check(
+        "9. create_ui_pipeline 落库",
+        repository.get_ui_pipeline("ui_verify") is not None,
+    )
+
+    ui_pipeline = build_ui_pipeline(ui_row)
+    check(
+        "9. build_ui_pipeline：id / params 模型 / 双 cron 触发器",
+        ui_pipeline.id == "ui_verify"
+        and ui_pipeline.params is not None
+        and [t.id for t in ui_pipeline.triggers]
+        == ["ui_verify_trigger_1", "ui_verify_trigger_2"],
+        str([t.id for t in ui_pipeline.triggers]),
+    )
+
+    try:
+        bad_row = repository.create_ui_pipeline(
+            {
+                "id": "ui_verify_bad",
+                "name": "坏数据源",
+                "task_type": "sql",
+                "sql_text": "SELECT 1",
+                "datasource": "verify_ds_missing",
+                "cron": None,
+                "retries": 0,
+                "retry_delay": 0.0,
+                "enabled": True,
+            }
+        )
+        build_ui_pipeline(bad_row)
+        check("9. 未知数据源抛 ValueError", False, "未抛出")
+    except ValueError:
+        check("9. 未知数据源抛 ValueError", True)
+    finally:
+        repository.delete_ui_pipeline("ui_verify_bad")
+
+    applied = apply_ui_pipeline(ui_row)
+    check(
+        "9. apply_ui_pipeline 注册进调度器（免重启）",
+        orchestrator.pipelines.get("ui_verify") is applied
+        and any(
+            j.id == "ui_verify__ui_verify_trigger_1"
+            for j in orchestrator.scheduler.get_jobs()
+        ),
+        str([j.id for j in orchestrator.scheduler.get_jobs() if j.id.startswith("ui_verify")]),
+    )
+    check(
+        "9. remove_ui_pipeline 注销且幂等",
+        remove_ui_pipeline("ui_verify")
+        and "ui_verify" not in orchestrator.pipelines
+        and remove_ui_pipeline("ui_verify") is False,
+    )
+
+    repository.update_ui_pipeline("ui_verify", {"name": "改名任务"})
+    check(
+        "9. update_ui_pipeline 生效",
+        repository.get_ui_pipeline("ui_verify").name == "改名任务",
+    )
+
+    repository.create_ui_pipeline(
+        {
+            "id": "ui_verify_off",
+            "name": "停用任务",
+            "task_type": "sql",
+            "sql_text": "SELECT 1",
+            "datasource": "verify_ds",
+            "cron": None,
+            "retries": 0,
+            "retry_delay": 0.0,
+            "enabled": False,
+        }
+    )
+    loaded = load_ui_pipelines()
+    check(
+        "9. 启动加载：启用任务注册、停用任务跳过",
+        "ui_verify" in orchestrator.pipelines
+        and "ui_verify_off" not in orchestrator.pipelines
+        and loaded >= 1,
+        f"loaded={loaded}",
+    )
+
+    # ---- 10) 补数/回填：逐日串行 + reason=backfill + 不受暂停限制 ----
+    from flowdeck.orchestrator.executor import MANUAL_TRIGGER_ID
+    from flowdeck.tasks.ui_registry import _backfill_worker
+
+    backfill_seen = []
+
+    class BackfillParams(BaseModel):
+        data_date: Optional[str] = None
+
+    @task
+    async def backfill_probe(params: BackfillParams):
+        backfill_seen.append(params.data_date)
+        return {"data_date": params.data_date}
+
+    p_backfill = Pipeline(
+        id="verify_backfill", tasks=[backfill_probe], params=BackfillParams
+    )
+    orchestrator.register_pipeline(p_backfill)
+
+    await _backfill_worker(
+        p_backfill, [datetime(2026, 10, 1), datetime(2026, 10, 2)]
+    )
+    check(
+        "10. 补数按日期升序逐日执行",
+        backfill_seen == ["2026-10-01", "2026-10-02"],
+        str(backfill_seen),
+    )
+    bf_runs, bf_total = repository.list_runs(
+        pipeline_id="verify_backfill", page=1, page_size=10
+    )
+    check(
+        "10. backfill run：trigger=_manual / reason=backfill / params 快照",
+        bf_total == 2
+        and all(r.reason == "backfill" and r.trigger_id == MANUAL_TRIGGER_ID for r in bf_runs)
+        and all(
+            json.loads(r.input_params).get("data_date") in ("2026-10-01", "2026-10-02")
+            for r in bf_runs
+        ),
+        str([(r.reason, r.trigger_id, r.input_params) for r in bf_runs]),
+    )
+
+    orchestrator.pause_pipeline("verify_backfill")
+    await _backfill_worker(p_backfill, [datetime(2026, 10, 3)])
+    orchestrator.resume_pipeline("verify_backfill")
+    _, bf_total2 = repository.list_runs(
+        pipeline_id="verify_backfill", page=1, page_size=10
+    )
+    check(
+        "10. 暂停期间手动补数仍执行（与立即运行同语义）",
+        bf_total2 == 3 and backfill_seen[-1] == "2026-10-03",
+        f"total={bf_total2} seen={backfill_seen}",
+    )
+
+    # ---- 11) 断点续跑：SKIPPED 复用上游输出 + source_run_id 追溯 ----
+    call_state = {"t2": 0}
+
+    @task
+    async def resume_t1():
+        return {"v": 1}
+
+    @task
+    async def resume_t2():
+        call_state["t2"] += 1
+        if call_state["t2"] == 1:
+            raise RuntimeError("t2-first-fail")
+        return {"v": 2}
+
+    @task
+    async def resume_t3():
+        return {"done": True}
+
+    p_resume = Pipeline(id="verify_resume", tasks=[resume_t1, resume_t2, resume_t3])
+    orchestrator.register_pipeline(p_resume)
+
+    src_run = orchestrator.run_pipeline_now(p_resume)
+    src_done = await wait_until(
+        lambda: find_run(
+            "verify_resume",
+            lambda r: r.id == src_run.id and r.status in ("failed", "succeeded"),
+        ),
+        10,
+        "续跑源 run 结束",
+    )
+    check(
+        "11. 首次运行 t2 失败 → run FAILED",
+        src_done.status == "failed" and "t2-first-fail" in (src_done.error or ""),
+    )
+    src_tasks = repository.get_task_runs(src_run.id)
+    check(
+        "11. 失败 run 任务记录：t1 成功、t2 失败、t3 未执行",
+        [t.status for t in src_tasks] == ["succeeded", "failed"],
+        str([(t.task_id, t.status) for t in src_tasks]),
+    )
+
+    resumed_run = orchestrator.run_pipeline_now(
+        p_resume, source_run_id=src_run.id, resume_from="resume_t2"
+    )
+    resumed_done = await wait_until(
+        lambda: find_run(
+            "verify_resume",
+            lambda r: r.id == resumed_run.id and r.status in ("failed", "succeeded"),
+        ),
+        10,
+        "续跑 run 结束",
+    )
+    check("11. 断点续跑 run SUCCEEDED", resumed_done.status == "succeeded")
+    check(
+        "11. source_run_id 记录来源 run",
+        resumed_done.source_run_id == src_run.id,
+        f"source_run_id={resumed_done.source_run_id}",
+    )
+    resumed_tasks = repository.get_task_runs(resumed_run.id)
+    check(
+        "11. 续跑任务序列：t1 SKIPPED → t2/t3 SUCCEEDED",
+        [t.status for t in resumed_tasks] == ["skipped", "succeeded", "succeeded"],
+        str([(t.task_id, t.status) for t in resumed_tasks]),
+    )
+    check(
+        "11. 续跑时 t2 只真实执行一次（累计 2 次调用）",
+        call_state["t2"] == 2,
+        f"calls={call_state['t2']}",
+    )
+    check(
+        "11. 续跑下游任务正常落盘",
+        read_task_data(resumed_run.id, "resume_t3") == {"done": True},
+    )
+
+    ghost_run = orchestrator.run_pipeline_now(
+        p_resume, source_run_id=src_run.id, resume_from="ghost"
+    )
+    ghost_done = await wait_until(
+        lambda: find_run(
+            "verify_resume",
+            lambda r: r.id == ghost_run.id and r.status in ("failed", "succeeded"),
+        ),
+        10,
+        "非法断点 run 结束",
+    )
+    check(
+        "11. resume_from 不在任务列表 → run FAILED（cannot resume）",
+        ghost_done.status == "failed" and "cannot resume" in (ghost_done.error or ""),
+        f"error={(ghost_done.error or '')[:120]}",
+    )
+
     # ---- 附：missed 巡检冒烟（验证 engine→orchestrator 延迟 import 无环）----
     await run_missed_patrol()
     check("附. run_missed_patrol 冒烟无异常", True)
@@ -411,6 +817,46 @@ async def main():
             for r in rules
         ),
     )
+
+    # ---- 附2: missed 巡检误报修复验证 ----
+    class _MissedCapture(logging.Handler):
+        records = []
+
+        def emit(self, record):
+            msg = record.getMessage()
+            if "Missed runs" in msg:
+                _MissedCapture.records.append(msg)
+
+    capture = _MissedCapture()
+    patrol_logger = logging.getLogger("flowdeck.notifications.engine")
+    patrol_logger.addHandler(capture)
+
+    @task
+    async def never_ran_task():
+        return {"ok": True}
+
+    register_pipeline(
+        id="verify_never_ran",
+        tasks=[never_ran_task],
+        triggers=[Trigger(id="never", schedule=CronTrigger(second="*/2"))],
+    )
+    check(
+        "附2. 新注册 trigger 无历史 run",
+        repository.first_run_time("verify_never_ran", "never") is None,
+    )
+    await run_missed_patrol()
+    check(
+        "附2. 无历史 run 的新 trigger 不误报 missed",
+        not any("verify_never_ran" in m for m in _MissedCapture.records),
+        str(_MissedCapture.records)[:160],
+    )
+    await run_missed_patrol()
+    check(
+        "附2. 窗口内有 run 的 trigger 不误报 missed（coalesce 兼容）",
+        not any("verify_cron" in m for m in _MissedCapture.records),
+        str(_MissedCapture.records)[:160],
+    )
+    patrol_logger.removeHandler(capture)
 
     orchestrator.stop()
     server.shutdown()

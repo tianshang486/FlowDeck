@@ -8,6 +8,8 @@ FlowDeck 的核心能力：
 
 - **代码即配置**：`@task` 定义任务、`register_pipeline(...)` 注册流水线，Cron/Interval 触发器随代码声明
 - **Web 控制台**：仪表盘、流水线管理、实时日志终端、运行统计图表、通知规则管理，全部内置
+- **界面配置任务**：SQL / 存储过程任务直接在 Web 上编写，存数据库、保存即热注册进调度器（免重启）
+- **补数与重跑**：指定历史日期区间逐日回填（`${data_date}` 自动覆盖）；失败 run 一键重跑整条或从失败任务断点续跑
 - **暂停留痕**：UI 暂停后定时触发记为 SKIPPED（有迹可查），手动触发不受影响，重启后状态保持
 - **失败告警**：failed / succeeded / timeout / missed 四类事件推送到 webhook（企业微信模板开箱即用）
 - **漏跑巡检**：每小时自动对比「预期触发数 vs 实际运行数」，漏跑即告警
@@ -78,7 +80,7 @@ demo 注册了 5 个流水线，覆盖全部典型用法：
 | demo_flaky | 纯手动 | 约 50% 概率失败（失败告警/重试演示） |
 | demo_timeout | 纯手动 | sleep 60 秒 + 超时 1 秒（超时中断演示） |
 
-页面总览：左侧边栏四个入口——**总览 / 流水线 / 通知规则 / 设置**；顶栏为当前页标题与主题切换按钮。
+页面总览：左侧边栏五个入口——**总览 / 流水线 / 任务配置 / 通知规则 / 设置**；顶栏为当前页标题与主题切换按钮。
 
 ## 4. 把 FlowDeck 接入自己的项目
 
@@ -114,6 +116,19 @@ register_pipeline(
 | `timeout_seconds` | FlowDeck 扩展：单次运行超时秒数，超时标记失败并发 timeout 事件 |
 | `Trigger(paused=True)` | 代码级暂停：该触发器完全不进调度器 |
 
+任务级失败重试（FlowDeck 扩展）：
+
+```python
+@task(retries=3, retry_delay=5)   # 失败后最多再试 3 次、每次间隔 5 秒（固定间隔）
+async def fetch_data():
+    ...
+```
+
+- `retries`：额外重试次数（总尝试 = retries+1），默认 0 不重试，按需配置；
+- `retry_delay`：每次重试前等待秒数，默认 0；
+- 仅普通异常触发重试；pipeline 超时取消不重试；重试期间占用 `timeout_seconds` 预算；
+  重试过程写入运行日志（`Task xxx failed (attempt 1/3), retrying in 5s`），全部尝试耗尽才记任务失败。
+
 启动方式（uvicorn factory）：
 
 ```python
@@ -136,14 +151,21 @@ yaml 文件路径：环境变量 `FLOWDECK_CONFIG` 指定，默认 `./flowdeck.c
 | 字段 | 默认值 | 说明 | 环境变量 |
 |---|---|---|---|
 | `database_url` | `sqlite:///./data/flowdeck.db` | SQLAlchemy 连接串（相对启动目录） | `FLOWDECK_DATABASE_URL` |
-| `frontend_url` | `http://127.0.0.1:8655` | 前端地址（预留字段，当前版本后端未实际使用） | `FLOWDECK_FRONTEND_URL` |
-| `allowed_origins` | `[]` | CORS 允许来源列表；前端 dev 模式需加 `http://localhost:5173` | `FLOWDECK_ALLOWED_ORIGINS`（JSON 数组） |
+| `allowed_origins` | 三个本地地址 | CORS 允许来源列表；前端 dev 模式需加 `http://localhost:5173` | `FLOWDECK_ALLOWED_ORIGINS`（JSON 数组） |
 | `storage_dir` | `.flowdeck` | 运行产物目录（日志 JSONL、任务输出 JSON） | `FLOWDECK_STORAGE_DIR` |
 | `retention_days` | `90` | 数据保留天数；每日 01:00 自动清理过期 runs 与文件产物；`0` 或负数 = 不清理 | `FLOWDECK_RETENTION_DAYS` |
 | `auth` | 不配置 | Basic Auth（见下）；不配置即不启用 | `FLOWDECK_AUTH`（JSON 对象） |
 | `notifications` | `[]` | yaml 声明的通知规则（UI 中只读，见第 8 节） | `FLOWDECK_NOTIFICATIONS`（JSON 数组） |
+| `datasources` | `{}` | 数据源连接串表（名称 → pyodbc 连接串），任务配置页的 SQL/存储过程任务按名称引用；凭证只在配置文件维护，任务定义只存名称不落库 | 建议写 yaml |
 
 > 复杂字段（列表/对象）建议直接写 yaml，环境变量方式需传 JSON 文本，以 `config.py` 为准。
+
+**运行时配置（Web 设置页在线修改，存 DB，优先级高于 yaml/env）：**
+
+- **数据保留天数**：设置页「数据管理」，保存后立即生效
+- **时区校验期望偏移**（`expected_utc_offset`）：设置页「服务配置」，格式 `+HH:MM`/`-HH:MM`，留空关闭检测；保存后即时生效
+- **CORS 允许来源**（`allowed_origins`）：设置页「服务配置」，每行一个来源（支持 `*`）；保存后**需重启服务生效**（中间件启动时绑定）
+- **Basic 认证**：设置页「服务配置」，可在线启用/停用/改凭证，保存后即时生效（密码仅写入、永不回显）；忘记密码时删除 DB `app_settings` 表 `auth_config` 行即可恢复
 
 **开启 Basic Auth**（公网/局域网暴露时建议启用）：
 
@@ -154,11 +176,11 @@ auth:
   password: "换成你自己的密码"
 ```
 
-启用后所有 `/api/*` 端点要求认证（`/api/health` 与 WebSocket 除外）。浏览器首次访问受保护数据时，前端会弹出一个原生认证小窗口，登录成功后自动刷新页面。
+或直接在 Web 设置页「服务配置 → Basic 认证」中启用。启用后所有 `/api/*` 端点要求认证（`/api/health` 与 WebSocket 除外）。浏览器首次访问受保护数据时，前端会弹出一个原生认证小窗口，登录成功后自动刷新页面。
 
 ## 6. Web UI 使用指南
 
-侧边栏导航：**总览 / 流水线 / 通知规则 / 设置**。
+侧边栏导航：**总览 / 流水线 / 任务配置 / 通知规则 / 设置**。
 
 ### 6.1 总览（仪表盘，路由 `/`）
 
@@ -190,7 +212,10 @@ auth:
 - 失败时显示醒目错误块，可展开完整 traceback
 - **任务进度列表**：每个任务的耗时与状态，点击展开该任务的**输出数据**（JSON 美化展示）
 - **日志终端**：先拉全量日志，运行中通过 WebSocket 实时追加新行，运行结束自动收尾；头部有错误/警告计数
-- 右上**重新运行**按钮：用原参数再触发一次，跳转新 run
+- 右上**重新运行**按钮，两种模式（均复用原 run 的输入参数快照，并记录「重跑来源」链接到原 run）：
+  - **整条重跑**：从第一个任务完整再跑一遍
+  - **断点续跑**：仅对失败的 run 可用——已成功任务不重复执行，从失败任务开始跑；已成功任务的输出数据直接复用原 run 落盘的产物（原产物文件已被保留期清理时续跑直接失败，宁可失败也不带错数据继续）
+  - ⚠️ 重跑是真实执行（SQL 会再次写库）：带写操作的流水线重跑前务必确认幂等性或先清理已写入的数据，页面警示文案中已提示
 
 ### 6.5 运行统计（路由 `/pipelines/{id}/stats`）
 
@@ -199,15 +224,54 @@ auth:
 - **时长趋势折线图**（成功/失败分色散点）、**状态分布环形图**（ECharts）
 - **日历热力图**：按天着色运行量，点击某日展开当日运行明细列表
 
-### 6.6 通知规则（路由 `/notifications`）
+### 6.6 任务配置（路由 `/ui-tasks`）
+
+不写代码、不改配置文件重启，直接在 Web 上维护 SQL / 存储过程任务：
+
+- **列表页**：表格列出全部任务（id、名称、类型徽标 SQL/存储过程、数据源、cron、超时、重试、启用开关、「已注册」状态）；右上**新建任务**按钮，每行**编辑 / 补数 / 删除**操作（删除有确认弹窗）
+- **编辑表单**字段：
+  - **id**：唯一标识，字母/数字/下划线（不能以 `__` 开头，系统保留）；创建后不可改
+  - **类型**：`SQL` = 直接执行 T-SQL 脚本；`存储过程` = 调用存储过程，只需填过程名
+  - **数据源**：下拉选择，选项来自配置文件 `datasources` 段（连接串/凭证不出配置文件、不落库）
+  - **SQL 脚本 / 过程名**：多行文本框直接写，支持时间变量（见下）
+  - **参数**：仅存储过程类型——键填过程形参名（如 `@数据日期`），值支持时间变量
+  - **cron**：5 段式表达式，每行一个（多行 = 多个定时触发）；留空 = 纯手动
+  - **超时秒数 / 重试次数 / 重试间隔**：与代码任务的 `timeout_seconds` / `retries` / `retry_delay` 同语义，默认不超时、0 次重试
+  - **启用开关**：关闭后任务从调度器移除（「已注册」变否），定义保留在库中，随时可再启用
+- **预览**：不连数据库，即时渲染时间变量替换后的最终脚本/参数，保存前确认将要执行的内容
+- **保存即生效**：新建/修改/删除都实时注册或注销进调度器，**无需重启服务**
+- **补数/回填**：对指定历史日期区间**逐日各执行一次**（每日自动把 `${data_date}` 覆盖为该日期、其它变量取默认值）；日期严格串行防同表并发写入；单个日期失败不中断后续日期；每次补数受 90 天区间上限保护；手动动作不受 UI 暂停影响（与「立即运行」一致），可配合暂停功能「提前暂停定时 + 手动补数」修复历史数据
+
+**时间变量**（SQL 脚本、过程参数值中均可使用）：
+
+| 变量 | 含义 | 示例值 |
+|---|---|---|
+| `${data_date}` | 业务数据日期 = 昨天（T-1，对齐「源数据次日完整」的数仓惯例） | `2026-10-15` |
+| `${today}` | 当前日期 | `2026-10-16` |
+| `${now}` | 当前日期时间 | `2026-10-16 08:30:00` |
+
+- 定时运行按触发时刻计算；手动运行/补数可传 `{"data_date": "2026-10-01"}` 覆盖（补数自动覆盖）
+- **未知变量直接报错拒绝执行**（如 `${bizdate}` 拼错），不会把占位符原样送进数据库
+- 补数区间内若任务本身有按天删除重写的逻辑，脚本写法示例：
+  `DELETE FROM dbo.report WHERE data_date = '${data_date}';` + `INSERT ... SELECT ... WHERE data_date = '${data_date}'`
+
+**前置配置**：`flowdeck.config.yaml` 声明数据源（改后需重启）：
+
+```yaml
+datasources:
+  dws: "DRIVER={ODBC Driver 17 for SQL Server};SERVER=10.0.0.5;DATABASE=DWS;UID=report;PWD=***"
+  erp: "DRIVER={ODBC Driver 17 for SQL Server};SERVER=10.0.0.6;DATABASE=BOZ_REPORT;Trusted_Connection=yes"
+```
+
+### 6.7 通知规则（路由 `/notifications`）
 
 - 表格列：事件标签（失败/成功/超时/未按计划）、匹配流水线、Webhook、模板、**启用开关**、来源徽标、操作
 - **来源=yaml** 的规则带只读提示「来自 flowdeck.config.yaml，请在配置文件中修改」，UI 不可改删
 - 右上**新建规则**按钮；编辑/删除在每行操作列，删除有确认弹窗
 
-### 6.7 设置（路由 `/settings`）
+### 6.8 设置（路由 `/settings`）
 
-共 7 个分区，除「配置说明/关于」外所有修改立即生效并持久化：
+共 7 个分区，除「关于」外所有修改立即生效并持久化：
 
 - **外观模式**：两张大预览卡，点击切换**暗色控制室**（默认）/ **浅色工作日**（存浏览器）
 - **界面语言**：**中文**（默认）/ **English**，切换即生效无需刷新（存浏览器）
@@ -217,8 +281,8 @@ auth:
   - **存储占用**：日志文件 / 运行数据 / 合计的体积与文件数、数据库运行记录总数、超过保留期待清理条数
   - **删除 N 天前数据**：手输天数执行一次清理（DB 与文件同步删，不受保留策略开关影响）
   - **清空全部数据**：初始化用——删除全部运行记录、日志与任务输出（含未过期数据），二次确认后执行，不可恢复
+- **服务配置**：时区校验偏移 / CORS 允许来源 / Basic 认证在线修改（存数据库，优先级高于 yaml/env；CORS 例外需重启生效）+ 启动级只读配置展示（数据库路径 / 存储目录，仅展示不可改）
 - **运行时信息**：后端版本、健康状态、服务器时区、API 基址（来自 `/api/health`）
-- **配置说明**：`flowdeck.config.yaml` 与 `FLOWDECK_*` 环境变量的静态说明
 - **关于 FlowDeck**：一句话定位与技术栈
 
 ## 7. HTTP API 速查
@@ -243,6 +307,12 @@ auth:
 | GET | `/api/runs/{run_id}` | 运行详情：task_runs、input_params、error |
 | GET | `/api/runs/{run_id}/logs` | 运行日志 JSONL（text/plain） |
 | GET | `/api/runs/{run_id}/data/{task_id}` | 单任务输出数据（JSON） |
+| POST | `/api/runs/{run_id}/rerun` | 重跑；body `{"resume": true}` 断点续跑（仅失败 run）/ 缺省整条重跑，返回新 `run_id` |
+| GET / POST | `/api/ui-pipelines` | UI 任务列表 / 新建（存 DB + 热注册进调度器） |
+| GET | `/api/ui-pipelines/datasources` | 数据源名称列表（不含连接串） |
+| POST | `/api/ui-pipelines/preview` | 预览时间变量渲染结果（不执行） |
+| PUT / DELETE | `/api/ui-pipelines/{id}` | 修改 / 删除 UI 任务（保存即生效） |
+| POST | `/api/ui-pipelines/{id}/backfill` | 补数回填，body `{"start_date": "YYYY-MM-DD", "end_date": ...}`（单次 ≤ 90 天） |
 | GET | `/api/dashboard/summary` | 今日/近 7 天汇总、最近失败、未来 24h 计划 |
 | GET / POST | `/api/notifications` | 通知规则列表 / 新建（UI 规则存 DB） |
 | PUT / DELETE | `/api/notifications/{id}` | 修改 / 删除（yaml 来源的规则返回 400） |
@@ -352,7 +422,7 @@ notifications:
 
 ```text
 data/
-└── flowdeck.db          # SQLite：pipeline_runs / task_runs / job_overrides / notification_rules
+└── flowdeck.db          # SQLite：pipeline_runs / task_runs / job_overrides / notification_rules / ui_pipelines / app_settings
 .flowdeck/
 ├── logs/
 │   └── run_42.jsonl     # 每次运行一个 JSON 行日志文件（UTF-8）

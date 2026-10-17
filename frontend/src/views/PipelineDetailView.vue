@@ -9,7 +9,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { getPipeline, runPipeline, pausePipeline, resumePipeline } from '../api/client'
+import { getPipeline, runPipeline, pausePipeline, resumePipeline, getUiPipelines } from '../api/client'
 import type { PipelineDetail } from '../api/types'
 import { useAppStore } from '../stores/app'
 import { useToast } from '../components/Toast'
@@ -23,6 +23,7 @@ import TaskList from '../components/pipeline/TaskList.vue'
 import TriggerList from '../components/pipeline/TriggerList.vue'
 import RunHistoryTable from '../components/pipeline/RunHistoryTable.vue'
 import ParamsForm from '../components/pipeline/ParamsForm.vue'
+import BackfillModal from '../components/BackfillModal.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -37,15 +38,24 @@ const pipelineId = computed(() => String(route.params.id ?? ''))
 const detail = ref<PipelineDetail | null>(null)
 const loading = ref(true)
 const loadError = ref<string | null>(null)
+/* 是否为 UI 配置的 SQL/存储过程任务：是则提供「补数」入口 */
+const isUiTask = ref(false)
+const backfillOpen = ref(false)
 
 async function load(): Promise<void> {
   loading.value = true
   loadError.value = null
   appStore.begin()
   try {
-    detail.value = await getPipeline(pipelineId.value)
+    const [detailData, uiList] = await Promise.all([
+      getPipeline(pipelineId.value),
+      getUiPipelines().catch(() => ({ items: [] })),
+    ])
+    detail.value = detailData
+    isUiTask.value = uiList.items.some((row) => row.id === detailData.id)
   } catch (error) {
     detail.value = null
+    isUiTask.value = false
     loadError.value = (error as Error).message || t('detail.loadFailed')
   } finally {
     loading.value = false
@@ -177,11 +187,23 @@ async function togglePause(): Promise<void> {
         >
           {{ detail.has_params ? t('detail.runWithParams') : t('common.runNow') }}
         </Btn>
+        <Btn v-if="detail && isUiTask" size="sm" @click="backfillOpen = true">
+          {{ t('uitasks.backfillBtn') }}
+        </Btn>
         <Btn v-if="detail" size="sm" :loading="pauseBusy" @click="togglePause">
           {{ detail.paused ? t('detail.resumeScheduling') : t('detail.pauseScheduling') }}
         </Btn>
       </template>
     </PageHeader>
+
+    <!-- 补数 / 回填（仅 UI 任务） -->
+    <BackfillModal
+      v-if="detail"
+      :open="backfillOpen"
+      :pipeline-id="detail.id"
+      :pipeline-name="detail.name"
+      @close="backfillOpen = false"
+    />
 
     <!-- 加载 / 错误 / 未找到 -->
     <div v-if="loading" class="page-loading"><Spinner :size="16" /> {{ t('detail.loadingDetail') }}</div>

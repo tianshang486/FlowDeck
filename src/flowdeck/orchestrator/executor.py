@@ -24,7 +24,7 @@ from flowdeck.logger import close_run_loggers, get_logger
 from flowdeck.notifications.engine import notification_manager
 from flowdeck.pipeline.context import pipeline_context, run_context, task_context
 from flowdeck.schemas import PipelineRunStatus
-from flowdeck.storage import write_task_data
+from flowdeck.storage import has_task_data, read_task_data, write_task_data
 
 MANUAL_TRIGGER_ID = "_manual"
 
@@ -48,18 +48,28 @@ class TaskFunctionSignature:
 def check_task_signature(func: Callable) -> TaskFunctionSignature:
     """判断任务函数是否声明了位置参数（接收上游数据）与 ``params`` 参数。
 
-    与 plombery 的实现保持一致（含其宽松判定行为），
     签名形如 ``def task_fn(previous_task_output, params: Model)``。
+    严格按 ``parameter.kind`` 显式分支判定（plombery 原实现把类属性
+    ``inspect.Parameter.VAR_POSITIONAL`` 当实例真值用，属恒真 bug，
+    这里修正语义：位置参数收上游数据、名为 ``params`` 的参数收配置、
+    ``**kwargs`` 收配置）。
     """
     result = TaskFunctionSignature()
 
     for name, parameter in inspect.signature(func).parameters.items():
-        if (
-            parameter.kind == inspect.Parameter.POSITIONAL_ONLY
-            or inspect.Parameter.VAR_POSITIONAL
-        ) and name != "params":
-            result.has_positional_args = True
-        elif parameter.VAR_KEYWORD or (parameter.KEYWORD_ONLY and name == "params"):
+        kind = parameter.kind
+        if kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.VAR_POSITIONAL,
+        ):
+            if name == "params":
+                result.has_params_arg = True
+            else:
+                result.has_positional_args = True
+        elif kind == inspect.Parameter.KEYWORD_ONLY and name == "params":
+            result.has_params_arg = True
+        elif kind == inspect.Parameter.VAR_KEYWORD:
             result.has_params_arg = True
 
     return result
@@ -133,11 +143,53 @@ def _finish_run(pipeline_run, status, event: str, pipeline, trigger, error=None)
     return run or pipeline_run
 
 
-async def _run_all_tasks(pipeline, pipeline_run, pipeline_params, logger):
-    """顺序执行全部 tasks：上游输出流向下游，失败即中断。"""
+async def _run_all_tasks(
+    pipeline,
+    pipeline_run,
+    pipeline_params,
+    logger,
+    resume_from: Optional[str] = None,
+    source_run_id: Optional[int] = None,
+):
+    """顺序执行全部 tasks：上游输出流向下游，失败即中断。
+
+    任务失败自动重试：``Task.retries`` 为额外重试次数（默认 0 不重试，
+    按需配置），每次间隔 retry_delay 秒（固定间隔）；重试只对普通异常生效，
+    超时取消（CancelledError）不重试直接中断。重试期间占用 pipeline
+    整体 timeout_seconds 预算。
+
+    断点续跑（``resume_from`` 指定起始 task id）：其前的任务不执行、记为
+    SKIPPED，输入数据从 ``source_run_id`` 原始 run 的输出文件复用；上游
+    产物文件已被清理时整个 run 失败（宁可失败也不带错数据继续跑）。
+    """
     flowing_data = None
 
+    if resume_from is not None and not any(t.id == resume_from for t in pipeline.tasks):
+        raise _TaskFailure(
+            f"cannot resume: task `{resume_from}` not found in pipeline `{pipeline.id}`"
+        )
+
+    resuming = resume_from is not None
     for task in pipeline.tasks:
+        if resuming and task.id != resume_from:
+            # 断点之前的任务：不执行，记 SKIPPED，并复用原 run 的输出供下游使用
+            logger.info("Task %s skipped (resumed from %s)", task.id, resume_from)
+            task_start = datetime.now()
+            task_run = repository.create_task_run(
+                pipeline_run.id, task.id, PipelineRunStatus.SKIPPED, task_start
+            )
+            _finish_task_run(task_run.id, task_start, PipelineRunStatus.SKIPPED)
+            if source_run_id is not None:
+                if not has_task_data(source_run_id, task.id):
+                    raise _TaskFailure(
+                        f"cannot resume: output of upstream task `{task.id}` in "
+                        f"run #{source_run_id} is missing (cleaned up?)"
+                    )
+                flowing_data = read_task_data(source_run_id, task.id)
+            continue
+
+        resuming = False
+
         logger.info("Executing task %s", task.id)
 
         task_start = datetime.now()
@@ -145,22 +197,40 @@ async def _run_all_tasks(pipeline, pipeline_run, pipeline_params, logger):
             pipeline_run.id, task.id, PipelineRunStatus.RUNNING, task_start
         )
 
-        try:
-            result = await _execute_task(task, flowing_data, pipeline_params)
-        except asyncio.CancelledError:
-            # 超时取消：当前 task 标记为失败后继续向上抛出
-            _finish_task_run(
-                task_run.id,
-                task_start,
-                PipelineRunStatus.FAILED,
-                error="task cancelled: pipeline timed out",
-            )
-            raise
-        except Exception:
-            error = traceback.format_exc()
-            logger.error("Task %s failed", task.id, exc_info=True)
-            _finish_task_run(task_run.id, task_start, PipelineRunStatus.FAILED, error=error)
-            raise _TaskFailure(error)
+        total_attempts = task.retries + 1
+        for attempt in range(1, total_attempts + 1):
+            try:
+                result = await _execute_task(task, flowing_data, pipeline_params)
+                break
+            except asyncio.CancelledError:
+                # 超时取消：当前 task 标记为失败后继续向上抛出（不重试）
+                _finish_task_run(
+                    task_run.id,
+                    task_start,
+                    PipelineRunStatus.FAILED,
+                    error="task cancelled: pipeline timed out",
+                )
+                raise
+            except Exception:
+                if attempt >= total_attempts:
+                    error = traceback.format_exc()
+                    logger.error(
+                        "Task %s failed after %d attempt(s)",
+                        task.id,
+                        attempt,
+                        exc_info=True,
+                    )
+                    _finish_task_run(task_run.id, task_start, PipelineRunStatus.FAILED, error=error)
+                    raise _TaskFailure(error)
+                logger.warning(
+                    "Task %s failed (attempt %d/%d), retrying in %ss",
+                    task.id,
+                    attempt,
+                    total_attempts,
+                    task.retry_delay,
+                )
+                if task.retry_delay > 0:
+                    await asyncio.sleep(task.retry_delay)
 
         _store_task_output(pipeline_run.id, task.id, result, logger)
         _finish_task_run(task_run.id, task_start, PipelineRunStatus.SUCCEEDED)
@@ -173,15 +243,19 @@ async def run(
     params: Optional[dict] = None,
     pipeline_run=None,
     reason: str = "scheduled",
+    resume_from: Optional[str] = None,
 ):
     """执行 pipeline 的全部 tasks（调度触发与手动触发共用入口）。
 
     - ``pipeline_run is None``：定时触发，先创建 PENDING run（reason="scheduled"）；
     - ``reason == "scheduled"`` 时执行 UI 暂停/触发器禁用拦截，命中则 run 标记
       SKIPPED 并写日志后返回；手动触发（reason="api"）不检查暂停状态；
-    - 任务顺序执行，上游输出流向下游；单个任务失败 → 整个 run FAILED 并中断后续；
+    - 任务顺序执行，上游输出流向下游；任务配置 retries 时失败自动重试
+      （默认 0 不重试），全部尝试耗尽 → 整个 run FAILED 并中断后续；
     - ``pipeline.timeout_seconds`` 有值时整个任务循环受 ``asyncio.wait_for`` 约束，
-      超时 → run FAILED（error 注明 timeout）+ "timeout" 事件。
+      超时 → run FAILED（error 注明 timeout）+ "timeout" 事件；
+    - ``resume_from``：断点续跑起始 task id（其前任务 SKIPPED 并复用
+      ``pipeline_run.source_run_id`` 原始 run 的任务输出）。
     """
 
     if pipeline_run is None:
@@ -221,6 +295,14 @@ async def run(
                     )
                 else:
                     skip_reason = "pipeline paused by UI"
+
+            # 停机日历拦截：命中区间（全部或指定任务）→ 定时触发跳过并记录
+            if not skip_reason:
+                downtime = repository.find_downtime_exception(
+                    pipeline.id, datetime.now().date()
+                )
+                if downtime:
+                    skip_reason = f"downtime calendar: {downtime.reason or 'no reason'}"
 
             if skip_reason:
                 pipeline_token = pipeline_context.set(pipeline)
@@ -274,11 +356,25 @@ async def run(
         try:
             if pipeline.timeout_seconds and pipeline.timeout_seconds > 0:
                 await asyncio.wait_for(
-                    _run_all_tasks(pipeline, pipeline_run, pipeline_params, logger),
+                    _run_all_tasks(
+                        pipeline,
+                        pipeline_run,
+                        pipeline_params,
+                        logger,
+                        resume_from=resume_from,
+                        source_run_id=pipeline_run.source_run_id,
+                    ),
                     timeout=pipeline.timeout_seconds,
                 )
             else:
-                await _run_all_tasks(pipeline, pipeline_run, pipeline_params, logger)
+                await _run_all_tasks(
+                    pipeline,
+                    pipeline_run,
+                    pipeline_params,
+                    logger,
+                    resume_from=resume_from,
+                    source_run_id=pipeline_run.source_run_id,
+                )
         except asyncio.TimeoutError:
             logger.error("Pipeline timed out after %ss", pipeline.timeout_seconds)
             return _finish_run(
@@ -302,6 +398,20 @@ async def run(
         return _finish_run(
             pipeline_run, PipelineRunStatus.SUCCEEDED, "succeeded", pipeline, trigger
         )
+    except Exception:
+        # 最终兜底（xxl-job 语义：执行异常必须落终态）：拦截检查/状态更新等
+        # 环节的意外异常若直接外抛，run 会永远停留在 PENDING/RUNNING
+        _logger.error("Pipeline run crashed unexpectedly", exc_info=True)
+        try:
+            return repository.update_run_status(
+                pipeline_run.id,
+                PipelineRunStatus.FAILED,
+                end_time=datetime.now(),
+                duration=(datetime.now() - pipeline_run.start_time).total_seconds(),
+                error=traceback.format_exc(),
+            )
+        except Exception:
+            return pipeline_run
     finally:
         if pipeline_run is not None:
             # 关闭本次 run 的全部 logger（pipeline 级 + 各 task 级）的文件句柄

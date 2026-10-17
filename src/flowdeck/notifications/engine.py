@@ -60,6 +60,21 @@ async def _send(webhook_url: str, payload: Dict[str, Any]) -> None:
         _logger.warning("Failed to send notification to %s", webhook_url, exc_info=True)
 
 
+def _row_to_schema(row) -> NotificationRuleSchema:
+    """DB 规则行 → NotificationRuleSchema（解析失败抛异常由调用方处理）。"""
+    events = json.loads(row.events) if row.events else []
+    mentioned_list = json.loads(row.mentioned_list) if row.mentioned_list else []
+    return NotificationRuleSchema(
+        name=row.name,
+        events=events,
+        pipeline_pattern=row.pipeline_pattern or "",
+        webhook_url=row.webhook_url,
+        template=row.template or "json",
+        mentioned_list=mentioned_list,
+        enabled=row.enabled,
+    )
+
+
 def _db_rules() -> List[NotificationRuleSchema]:
     """DB 规则 → NotificationRuleSchema（坏行跳过并记日志）。"""
     from flowdeck.database import repository
@@ -67,17 +82,7 @@ def _db_rules() -> List[NotificationRuleSchema]:
     rules: List[NotificationRuleSchema] = []
     for row in repository.list_rules_db():
         try:
-            events = json.loads(row.events) if row.events else []
-            rules.append(
-                NotificationRuleSchema(
-                    name=row.name,
-                    events=events,
-                    pipeline_pattern=row.pipeline_pattern or "",
-                    webhook_url=row.webhook_url,
-                    template=row.template or "json",
-                    enabled=row.enabled,
-                )
-            )
+            rules.append(_row_to_schema(row))
         except Exception:
             _logger.warning(
                 "Skipping invalid notification rule %s (%s)",
@@ -104,19 +109,7 @@ class RuleManager:
 
         for row in repository.list_rules_db():
             try:
-                events = json.loads(row.events) if row.events else []
-                mentioned_list = (
-                    json.loads(row.mentioned_list) if row.mentioned_list else []
-                )
-                NotificationRuleSchema(
-                    name=row.name,
-                    events=events,
-                    pipeline_pattern=row.pipeline_pattern or "",
-                    webhook_url=row.webhook_url,
-                    template=row.template or "json",
-                    mentioned_list=mentioned_list,
-                    enabled=row.enabled,
-                )
+                rule = _row_to_schema(row)
             except Exception:
                 _logger.warning(
                     "Skipping invalid notification rule %s (%s)",
@@ -127,17 +120,7 @@ class RuleManager:
                 continue
 
             rules.append(
-                {
-                    "id": row.id,
-                    "name": row.name,
-                    "events": events,
-                    "pipeline_pattern": row.pipeline_pattern or "",
-                    "webhook_url": row.webhook_url,
-                    "template": row.template or "json",
-                    "mentioned_list": mentioned_list,
-                    "enabled": row.enabled,
-                    "source": row.source or "ui",
-                }
+                {**rule.model_dump(), "id": row.id, "source": row.source or "ui"}
             )
 
         return rules
@@ -237,8 +220,15 @@ def _count_expected_fires(schedule, window_start: datetime, now: datetime) -> in
 
 
 async def run_missed_patrol() -> None:
-    """每小时（minute=10）巡检：每个活跃 trigger，回看 65 分钟窗口，
-    预期触发数 > 实际 run 数 → emit missed 事件。
+    """每小时（minute=10）巡检：每个活跃 trigger，回看 65 分钟窗口
+    （起点不早于该 trigger 首次 run 时间），窗口内预期有触发却没有任何
+    run 记录（含 SKIPPED）→ emit missed 事件。
+
+    判定用「零记录」而非次数对比，原因：
+    - 新注册 pipeline 的窗口会覆盖其注册前的时间段（次数对比必误报）；
+    - 调度器 coalesce=True 会把密集触发合并为一次执行（次数对比必误报）；
+    - 暂停/禁用期间的触发会留 SKIPPED 记录，视为已处理不算漏跑。
+    「窗口内零记录」只抓真正的漏跑（服务宕机、进程被杀等）。
     """
     from flowdeck.database import repository
     from flowdeck.orchestrator import orchestrator
@@ -261,14 +251,30 @@ async def run_missed_patrol() -> None:
                 if repository.is_trigger_disabled(pipeline.id, trigger.id):
                     continue
 
+                first_run = repository.first_run_time(pipeline.id, trigger.id)
+                if first_run is None:
+                    # 该 trigger 从未有 run 记录（新注册/从未触发）：没有历史
+                    # 基线可比对，跳过本次巡检，避免新任务首个巡检周期误报
+                    continue
+                # 窗口起点不早于首次 run 时间：pipeline 注册前的时间段不计入
+                effective_start_naive = max(window_start_naive, first_run)
+                effective_start_aware = effective_start_naive.astimezone()
+
                 expected = _count_expected_fires(
-                    trigger.schedule, window_start_aware, now_aware
+                    trigger.schedule, effective_start_aware, now_aware
                 )
                 actual = repository.count_runs_in_window(
-                    pipeline.id, trigger.id, window_start_naive, now_naive
+                    pipeline.id, trigger.id, effective_start_naive, now_naive
                 )
 
-                if expected > actual:
+                # 判定条件用「零记录」而非次数对比：coalesce 会把密集触发合并
+                # 为一次执行；暂停/禁用期间的触发也留有 SKIPPED 记录。只有预期
+                # 有触发却一条记录都没有，才是真正的漏跑（服务宕机等）。
+                if expected >= 1 and actual == 0:
+                    effective_minutes = max(
+                        1,
+                        round((now_naive - effective_start_naive).total_seconds() / 60),
+                    )
                     _logger.warning(
                         "Missed runs: pipeline=%s trigger=%s expected=%d actual=%d "
                         "in window (%s, %s]",
@@ -276,7 +282,7 @@ async def run_missed_patrol() -> None:
                         trigger.id,
                         expected,
                         actual,
-                        window_start_naive,
+                        effective_start_naive,
                         now_naive,
                     )
                     notification_manager.emit_custom(
@@ -288,13 +294,13 @@ async def run_missed_patrol() -> None:
                             "trigger_name": trigger.name,
                             "expected_count": expected,
                             "actual_count": actual,
-                            "window_start": window_start_naive.strftime(
+                            "window_start": effective_start_naive.strftime(
                                 "%Y-%m-%d %H:%M:%S"
                             ),
                             "window_end": now_naive.strftime("%Y-%m-%d %H:%M:%S"),
                             "status": "missed",
                             "detail": (
-                                f"过去 {MISSED_PATROL_WINDOW_MINUTES} 分钟窗口内"
+                                f"过去 {effective_minutes} 分钟窗口内"
                                 f"预期运行 {expected} 次，实际 {actual} 次"
                             ),
                         },

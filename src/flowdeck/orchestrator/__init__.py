@@ -18,7 +18,6 @@ from apscheduler.triggers.date import DateTrigger
 
 from flowdeck.database import repository
 from flowdeck.database.models import PipelineRun
-from flowdeck.config import settings
 from flowdeck.notifications.engine import run_missed_patrol
 from flowdeck.pipeline._utils import get_job_id
 from flowdeck.pipeline.pipeline import Pipeline
@@ -95,19 +94,21 @@ class _Orchestrator:
         self.scheduler = AsyncIOScheduler()
         self._all_pipelines: Dict[str, Pipeline] = {}
         self._all_triggers: Dict[str, Tuple[Pipeline, Trigger]] = {}
-        self._check_timezone()
 
     def _check_timezone(self) -> None:
-        """时区防漂移自检：实际 UTC 偏移与期望不符时显式告警（防静默错位）。"""
+        """时区防漂移自检：实际 UTC 偏移与期望不符时显式告警（防静默错位）。
+
+        在 start()（init_db 之后）调用，期望值走 DB 优先（设置页可改）。
+        """
         offset = datetime.now().astimezone().strftime("%z")
-        expected = settings.expected_utc_offset.replace(":", "").strip()
+        expected = repository.get_expected_utc_offset().replace(":", "").strip()
         if expected and offset != expected:
             _logger.error(
                 "Timezone mismatch: server UTC offset is %s but expected %s "
-                "(config expected_utc_offset). Scheduled fire times and stored "
+                "(settings expected_utc_offset). Scheduled fire times and stored "
                 "naive datetimes will be misaligned until the OS timezone is fixed.",
                 offset,
-                settings.expected_utc_offset,
+                expected,
             )
 
     def register_pipeline(self, pipeline: Pipeline) -> None:
@@ -148,6 +149,23 @@ class _Orchestrator:
         """按 id 查找已注册 pipeline，未找到返回 None。"""
         return self._all_pipelines.get(pipeline_id)
 
+    def unregister_pipeline(self, pipeline_id: str) -> bool:
+        """注销 pipeline：移除调度器 job 与注册表（UI 任务改/删后重建用）。
+
+        幂等：未注册时返回 False 不报错。
+        """
+        pipeline = self._all_pipelines.pop(pipeline_id, None)
+        if pipeline is None:
+            return False
+
+        for trigger in pipeline.triggers:
+            job_id = get_job_id(pipeline.id, trigger.id)
+            self._all_triggers.pop(job_id, None)
+            if self.scheduler.get_job(job_id):
+                self.scheduler.remove_job(job_id)
+
+        return True
+
     @property
     def pipelines(self) -> Dict[str, Pipeline]:
         return self._all_pipelines
@@ -171,6 +189,8 @@ class _Orchestrator:
         trigger: Optional[Trigger] = None,
         params: Optional[dict] = None,
         reason: str = "api",
+        source_run_id: Optional[int] = None,
+        resume_from: Optional[str] = None,
     ) -> PipelineRun:
         """立即手动触发一次运行（不检查 UI 暂停状态），返回 PENDING run。
 
@@ -178,6 +198,10 @@ class _Orchestrator:
         executor.submit_job + DateTrigger —— 走 APScheduler 执行通道，
         在 async 上下文与 sync 线程（如 FastAPI 线程池端点）里都能投递，
         且统一 job 执行/异常日志路径。要求 scheduler 已 start。
+
+        - ``source_run_id``：重跑/断点续跑来源 run（记入 runs 表供追溯）；
+        - ``resume_from``：断点续跑起始 task id（其前任务记 SKIPPED，
+          输出数据从 source_run_id 的产物文件复用）。
         """
         if pipeline.params is not None and params:
             if not isinstance(params, dict):
@@ -200,6 +224,7 @@ class _Orchestrator:
             start_time=datetime.now(),
             reason=reason,
             input_params=params or None,
+            source_run_id=source_run_id,
         )
 
         executor: AsyncIOExecutor = self.scheduler._lookup_executor("default")
@@ -215,6 +240,7 @@ class _Orchestrator:
                     "params": params,
                     "pipeline_run": pipeline_run,
                     "reason": reason,
+                    "resume_from": resume_from,
                 },
                 max_instances=10_000,
                 misfire_grace_time=None,
@@ -274,6 +300,7 @@ class _Orchestrator:
 
     def start(self) -> None:
         repository.init_db()
+        self._check_timezone()
         self._register_system_jobs()
         self.scheduler.start()
 
@@ -312,6 +339,10 @@ def run_pipeline_now(
     trigger: Optional[Trigger] = None,
     params: Optional[dict] = None,
     reason: str = "api",
+    source_run_id: Optional[int] = None,
+    resume_from: Optional[str] = None,
 ) -> PipelineRun:
     """模块级便捷封装（plombery 兼容），委托给 orchestrator 单例。"""
-    return orchestrator.run_pipeline_now(pipeline, trigger, params, reason)
+    return orchestrator.run_pipeline_now(
+        pipeline, trigger, params, reason, source_run_id, resume_from
+    )

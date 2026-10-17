@@ -5,8 +5,10 @@
    - 界面语言：中文 / English（i18n setLocale，localStorage 持久化）
    - 时间显示：服务器本地 / UTC / 跟随浏览器（format.ts 展示层转换）
    - 数据管理：保留天数在线修改（存 DB）、存储占用统计、立即清理
+   - 服务配置：时区校验偏移 / CORS 来源 / Basic 认证（存 DB 即时生效，
+     CORS 例外需重启）+ 启动级只读配置展示
    - 运行时信息：GET /api/health（版本 / 状态 / API 基址 / 服务器时区）
-   - 配置说明 + 关于
+   - 关于
    ============================================================ */
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -17,7 +19,7 @@ import {
   getSystemSettings,
   updateSystemSettings,
 } from '../api/client'
-import type { HealthInfo, StorageStats } from '../api/types'
+import type { HealthInfo, StartupConfig, StorageStats } from '../api/types'
 import {
   formatBytes,
   formatDateTime,
@@ -35,6 +37,7 @@ import PageHeader from '../components/PageHeader.vue'
 import Card from '../components/Card.vue'
 import Spinner from '../components/Spinner.vue'
 import Btn from '../components/Btn.vue'
+import ToggleSwitch from '../components/notifications/ToggleSwitch.vue'
 
 const { t } = useI18n()
 const themeStore = useThemeStore()
@@ -207,9 +210,125 @@ async function runCleanupAll(): Promise<void> {
   }
 }
 
+/* ---------------- 服务配置（时区偏移 / CORS / Basic 认证） ---------------- */
+
+const svcLoading = ref(true)
+const svcError = ref<string | null>(null)
+const offsetInput = ref<string>('')
+const originsInput = ref<string>('')
+const savingOffset = ref(false)
+const savingOrigins = ref(false)
+const startupConfig = ref<StartupConfig | null>(null)
+
+const authEnabled = ref(false)
+const authUsername = ref<string>('')
+const authPassword = ref<string>('')
+const authHasPassword = ref(false)
+const authSource = ref<'db' | 'yaml' | 'none'>('none')
+const savingAuth = ref(false)
+
+async function loadServiceConfig(): Promise<void> {
+  svcLoading.value = true
+  svcError.value = null
+  try {
+    const s = await getSystemSettings()
+    offsetInput.value = s.expected_utc_offset
+    originsInput.value = s.allowed_origins.join('\n')
+    startupConfig.value = s.startup_config
+    authEnabled.value = s.auth.enabled
+    authUsername.value = s.auth.username ?? ''
+    authHasPassword.value = s.auth.has_password
+    authSource.value = s.auth.source
+  } catch (error) {
+    svcError.value = (error as Error).message || t('common.operationFailed')
+  } finally {
+    svcLoading.value = false
+  }
+}
+
+const OFFSET_RE = /^[+-]\d{2}:\d{2}$/
+const offsetValid = computed(
+  () => offsetInput.value.trim() === '' || OFFSET_RE.test(offsetInput.value.trim()),
+)
+
+async function saveOffset(): Promise<void> {
+  if (!offsetValid.value) {
+    toast.error(t('settings.offsetInvalid'))
+    return
+  }
+  savingOffset.value = true
+  try {
+    const saved = await updateSystemSettings({ expected_utc_offset: offsetInput.value.trim() })
+    offsetInput.value = saved.expected_utc_offset
+    toast.success(t('settings.offsetSaved'))
+    void loadHealth() // 时区告警徽标即时刷新
+  } catch (error) {
+    toast.error((error as Error).message || t('common.operationFailed'))
+  } finally {
+    savingOffset.value = false
+  }
+}
+
+const ORIGIN_RE = /^(https?:\/\/[A-Za-z0-9.\-*]+(:\d+)?|\*)$/
+const originLines = computed(() =>
+  originsInput.value.split('\n').map((line) => line.trim()).filter(Boolean),
+)
+const originsValid = computed(
+  () => originLines.value.length > 0 && originLines.value.every((line) => ORIGIN_RE.test(line)),
+)
+
+async function saveOrigins(): Promise<void> {
+  if (!originsValid.value) {
+    toast.error(t('settings.originsInvalid'))
+    return
+  }
+  savingOrigins.value = true
+  try {
+    const saved = await updateSystemSettings({ allowed_origins: originLines.value })
+    originsInput.value = saved.allowed_origins.join('\n')
+    toast.success(t('settings.originsSaved'))
+  } catch (error) {
+    toast.error((error as Error).message || t('common.operationFailed'))
+  } finally {
+    savingOrigins.value = false
+  }
+}
+
+async function saveAuth(): Promise<void> {
+  if (authEnabled.value && !authUsername.value.trim()) {
+    toast.error(t('settings.authUserRequired'))
+    return
+  }
+  if (authEnabled.value && !authHasPassword.value && !authPassword.value) {
+    toast.error(t('settings.authPassRequired'))
+    return
+  }
+  savingAuth.value = true
+  try {
+    const saved = await updateSystemSettings({
+      auth: {
+        enabled: authEnabled.value,
+        username: authUsername.value.trim(),
+        ...(authPassword.value ? { password: authPassword.value } : {}),
+      },
+    })
+    authEnabled.value = saved.auth.enabled
+    authUsername.value = saved.auth.username ?? ''
+    authHasPassword.value = saved.auth.has_password
+    authSource.value = saved.auth.source
+    authPassword.value = ''
+    toast.success(t('settings.authSaved'))
+  } catch (error) {
+    toast.error((error as Error).message || t('common.operationFailed'))
+  } finally {
+    savingAuth.value = false
+  }
+}
+
 onMounted(() => {
   void loadHealth()
   void loadData()
+  void loadServiceConfig()
   clockTimer = window.setInterval(() => {
     nowTick.value = Date.now()
   }, 1000)
@@ -482,37 +601,113 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
       </Card>
     </section>
 
-    <section class="grid-2 grid-2--below">
-      <!-- ======== 配置说明 ======== -->
-      <Card
-        :title="t('settings.configTitle')"
-        :subtitle="t('settings.configDesc')"
-        padded
-      >
-        <div class="config-doc">
-          <i18n-t keypath="settings.configText1" tag="p" class="config-doc__text" scope="global">
-            <template #yaml><code>flowdeck.config.yaml</code></template>
-            <template #env><code>FLOWDECK_</code></template>
-            <template #config><code>FLOWDECK_CONFIG</code></template>
-          </i18n-t>
-          <pre class="config-doc__code"><code># flowdeck.config.yaml
-retention_days: 90          # 运行记录与日志的数据保留天数
-auth:                       # Basic 认证（不配置则接口完全开放）
-  username: admin
-  password: secret
-notifications:              # 通知规则（YAML 来源的规则在界面只读）
-  - name: 失败告警
-    events: [failed, timeout]
-    pipeline_pattern: "^demo_"
-    webhook_url: https://example.com/hook
-    template: json          # json / wecom_text / wecom_markdown</code></pre>
-          <i18n-t keypath="settings.configText2" tag="p" class="config-doc__text" scope="global">
-            <template #example><code>FLOWDECK_RETENTION_DAYS=90</code></template>
-          </i18n-t>
-          <p class="config-doc__tip">{{ t('settings.configTip') }}</p>
+    <!-- ======== 服务配置 ======== -->
+    <section class="grid-2">
+      <Card :title="t('settings.serviceTitle')" :subtitle="t('settings.serviceDesc')" padded>
+        <div v-if="svcLoading" class="health-loading">
+          <Spinner :size="15" /> {{ t('common.loading') }}
         </div>
+        <div v-else-if="svcError" class="health-error">
+          <p class="health-error__text">{{ svcError }}</p>
+          <Btn size="sm" @click="loadServiceConfig">{{ t('common.retry') }}</Btn>
+        </div>
+        <template v-else>
+          <div class="svc-block">
+            <label class="data-block__label" for="offset-input">
+              {{ t('settings.offsetLabel') }}
+            </label>
+            <div class="retention-row">
+              <input
+                id="offset-input"
+                v-model="offsetInput"
+                class="fd-input fd-input--surface fd-input--mono offset-input"
+                :class="{ 'retention-input--invalid': !offsetValid }"
+                type="text"
+                placeholder="+08:00"
+              />
+              <Btn variant="primary" :loading="savingOffset" @click="saveOffset">
+                {{ t('common.save') }}
+              </Btn>
+            </div>
+            <p class="data-block__hint">{{ t('settings.offsetHint') }}</p>
+          </div>
+
+          <div class="svc-block">
+            <label class="data-block__label" for="origins-input">
+              {{ t('settings.originsLabel') }}
+            </label>
+            <textarea
+              id="origins-input"
+              v-model="originsInput"
+              class="fd-input fd-input--surface fd-input--mono origins-input"
+              :class="{ 'retention-input--invalid': !originsValid }"
+              rows="4"
+              spellcheck="false"
+            />
+            <div class="retention-row">
+              <Btn variant="primary" :loading="savingOrigins" @click="saveOrigins">
+                {{ t('common.save') }}
+              </Btn>
+            </div>
+            <p class="data-block__hint">{{ t('settings.originsHint') }}</p>
+          </div>
+
+          <div class="svc-block svc-block--readonly">
+            <span class="data-block__label">{{ t('settings.startupLabel') }}</span>
+            <div class="storage-stat">
+              <span class="storage-stat__key">{{ t('settings.startupDbUrl') }}</span>
+              <span class="storage-stat__value">{{ startupConfig?.database_url ?? '—' }}</span>
+            </div>
+            <div class="storage-stat">
+              <span class="storage-stat__key">{{ t('settings.startupStorageDir') }}</span>
+              <span class="storage-stat__value">{{ startupConfig?.storage_dir ?? '—' }}</span>
+            </div>
+            <p class="data-block__hint">{{ t('settings.startupHint') }}</p>
+          </div>
+        </template>
       </Card>
 
+      <!-- ======== Basic 认证 ======== -->
+      <Card :title="t('settings.authTitle')" :subtitle="t('settings.authDesc')" padded>
+        <div class="svc-block">
+          <div class="auth-toggle-row">
+            <ToggleSwitch v-model="authEnabled" />
+            <span class="auth-toggle-row__label">{{ t('settings.authEnable') }}</span>
+          </div>
+          <div class="retention-row">
+            <input
+              v-model="authUsername"
+              class="fd-input fd-input--surface auth-input"
+              type="text"
+              :placeholder="t('settings.authUsernamePlaceholder')"
+              autocomplete="off"
+            />
+          </div>
+          <div class="retention-row">
+            <input
+              v-model="authPassword"
+              class="fd-input fd-input--surface auth-input"
+              type="password"
+              :placeholder="t('settings.authPasswordPlaceholder')"
+              autocomplete="new-password"
+            />
+          </div>
+          <div class="retention-row">
+            <Btn variant="primary" :loading="savingAuth" @click="saveAuth">
+              {{ t('common.save') }}
+            </Btn>
+          </div>
+          <p class="data-block__hint">
+            {{ authEnabled ? t('settings.authBrowserNote') : t('settings.authOpenNote') }}
+          </p>
+          <p v-if="authSource === 'yaml'" class="data-block__hint">
+            {{ t('settings.authSourceYaml') }}
+          </p>
+        </div>
+      </Card>
+    </section>
+
+    <section class="grid-1 grid-2--below">
       <!-- ======== 关于 ======== -->
       <Card :title="t('settings.aboutTitle')" padded>
         <div class="about">
@@ -878,6 +1073,57 @@ notifications:              # 通知规则（YAML 来源的规则在界面只读
   width: 90px;
 }
 
+/* ---------- 服务配置 ---------- */
+
+.svc-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.svc-block + .svc-block {
+  margin-top: 20px;
+}
+
+.svc-block--readonly {
+  padding-top: 14px;
+  border-top: 1px dashed var(--border);
+}
+
+.offset-input {
+  width: 120px;
+  padding: 7px 12px;
+  color: var(--text-strong);
+  font-size: 13px;
+}
+
+.origins-input {
+  width: 100%;
+  resize: vertical;
+  padding: 8px 12px;
+  color: var(--text-strong);
+  line-height: 1.7;
+}
+
+.auth-toggle-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.auth-toggle-row__label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-strong);
+}
+
+.auth-input {
+  width: 220px;
+  padding: 7px 12px;
+  color: var(--text-strong);
+  font-size: 13px;
+}
+
 /* ---------- 实时时钟（时间显示分区） ---------- */
 
 .tz-clock {
@@ -911,41 +1157,6 @@ notifications:              # 通知规则（YAML 来源的规则在界面只读
   border: 1px solid var(--accent-line);
   border-radius: var(--radius-pill);
   padding: 1px 9px;
-}
-
-/* ---------- 配置说明 ---------- */
-
-.config-doc {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.config-doc__text {
-  font-size: 13px;
-  line-height: 1.75;
-  color: var(--text);
-}
-
-.config-doc__text code {
-  color: var(--info);
-  padding: 0.05em 0.45em;
-}
-
-.config-doc__code {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.7;
-}
-
-.config-doc__tip {
-  padding: 10px 14px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--accent-line);
-  background: var(--accent-soft);
-  font-size: 12.5px;
-  line-height: 1.7;
-  color: var(--text);
 }
 
 /* ---------- 关于 ---------- */

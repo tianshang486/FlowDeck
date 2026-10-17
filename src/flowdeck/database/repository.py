@@ -75,6 +75,22 @@ def _migrate_schema(engine) -> None:
                     text("ALTER TABLE notification_rules ADD COLUMN mentioned_list TEXT")
                 )
 
+    if "pipeline_runs" in tables:
+        columns = {col["name"] for col in inspector.get_columns("pipeline_runs")}
+        if "source_run_id" not in columns:
+            with engine.begin() as conn:
+                conn.execute(
+                    text("ALTER TABLE pipeline_runs ADD COLUMN source_run_id INTEGER")
+                )
+
+    if "ui_pipelines" in tables:
+        columns = {col["name"] for col in inspector.get_columns("ui_pipelines")}
+        if "schedule_json" not in columns:
+            with engine.begin() as conn:
+                conn.execute(
+                    text("ALTER TABLE ui_pipelines ADD COLUMN schedule_json TEXT")
+                )
+
 
 # ---------------------------------------------------------------------------
 # Runs
@@ -88,6 +104,7 @@ def create_pipeline_run(
     start_time: datetime,
     reason: str = "manual",
     input_params: Optional[dict] = None,
+    source_run_id: Optional[int] = None,
 ) -> models.PipelineRun:
     with SessionLocal() as db:
         run = models.PipelineRun(
@@ -101,6 +118,7 @@ def create_pipeline_run(
                 if input_params
                 else None
             ),
+            source_run_id=source_run_id,
         )
         db.add(run)
         db.commit()
@@ -201,6 +219,19 @@ def delete_runs_before(cutoff: datetime) -> List[int]:
             db.commit()
 
         return ids
+
+
+def first_run_time(pipeline_id: str, trigger_id: str) -> Optional[datetime]:
+    """该 trigger 最早一次 run 的开始时间（naive）；从未运行过返回 None。"""
+    with SessionLocal() as db:
+        return (
+            db.query(func.min(models.PipelineRun.start_time))
+            .filter(
+                models.PipelineRun.pipeline_id == pipeline_id,
+                models.PipelineRun.trigger_id == trigger_id,
+            )
+            .scalar()
+        )
 
 
 def count_runs_in_window(
@@ -581,6 +612,9 @@ def delete_rule(rule_id: int) -> bool:
 
 SETTING_RETENTION_DAYS = "retention_days"
 SETTING_DISPLAY_TZ = "display_tz"
+SETTING_EXPECTED_UTC_OFFSET = "expected_utc_offset"
+SETTING_ALLOWED_ORIGINS = "allowed_origins"
+SETTING_AUTH_CONFIG = "auth_config"
 
 
 def get_setting(key: str) -> Optional[str]:
@@ -610,3 +644,207 @@ def get_retention_days() -> int:
         except (TypeError, ValueError):
             pass  # 脏数据回落默认
     return settings.retention_days
+
+
+def get_expected_utc_offset() -> str:
+    """动态时区校验偏移：DB 优先，回落 yaml/env 默认。空串 = 关闭检测。
+
+    DB 不可读时（如首次启动建库前）静默回落默认，保证启动链路不中断。
+    """
+    try:
+        raw = get_setting(SETTING_EXPECTED_UTC_OFFSET)
+    except Exception:
+        raw = None
+    if raw is not None:
+        return raw
+    return settings.expected_utc_offset
+
+
+def get_allowed_origins() -> List[str]:
+    """动态 CORS 允许来源：DB 优先（JSON 数组），回落 yaml/env 默认。"""
+    try:
+        raw = get_setting(SETTING_ALLOWED_ORIGINS)
+    except Exception:
+        raw = None
+    if raw is not None:
+        try:
+            data = json.loads(raw)
+            if isinstance(data, list):
+                return [str(item) for item in data]
+        except (TypeError, ValueError):
+            pass  # 脏数据回落默认
+    return list(settings.allowed_origins)
+
+
+def get_auth_config() -> Optional[Dict[str, Any]]:
+    """DB 中的 Basic 认证配置（{enabled, username, password}）；未设置返回 None。
+
+    与 yaml settings.auth 的优先级由调用方决定（DB 优先）。
+    """
+    try:
+        raw = get_setting(SETTING_AUTH_CONFIG)
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+# ---------------------------------------------------------------------------
+# UIPipelines（界面定义的 SQL/存储过程任务）
+# ---------------------------------------------------------------------------
+
+_UI_PIPELINE_FIELDS = (
+    "name",
+    "description",
+    "task_type",
+    "sql_text",
+    "params_json",
+    "datasource",
+    "cron",
+    "schedule_json",
+    "timeout_seconds",
+    "retries",
+    "retry_delay",
+    "enabled",
+)
+
+
+def list_ui_pipelines() -> List[models.UIPipeline]:
+    with SessionLocal() as db:
+        return (
+            db.query(models.UIPipeline)
+            .order_by(models.UIPipeline.id.asc())
+            .all()
+        )
+
+
+def get_ui_pipeline(pipeline_id: str) -> Optional[models.UIPipeline]:
+    with SessionLocal() as db:
+        return db.get(models.UIPipeline, pipeline_id)
+
+
+def create_ui_pipeline(fields: Dict[str, Any]) -> models.UIPipeline:
+    pipeline_id = fields["id"]
+    fields = {k: v for k, v in fields.items() if k in _UI_PIPELINE_FIELDS}
+    with SessionLocal() as db:
+        row = models.UIPipeline(id=pipeline_id, **fields)
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        return row
+
+
+def update_ui_pipeline(
+    pipeline_id: str, fields: Dict[str, Any]
+) -> Optional[models.UIPipeline]:
+    fields = {k: v for k, v in fields.items() if k in _UI_PIPELINE_FIELDS}
+    with SessionLocal() as db:
+        row = db.get(models.UIPipeline, pipeline_id)
+        if row is None:
+            return None
+        for key, value in fields.items():
+            setattr(row, key, value)
+        row.updated_at = datetime.now()
+        db.commit()
+        db.refresh(row)
+        return row
+
+
+def delete_ui_pipeline(pipeline_id: str) -> bool:
+    with SessionLocal() as db:
+        deleted = (
+            db.query(models.UIPipeline)
+            .filter(models.UIPipeline.id == pipeline_id)
+            .delete(synchronize_session=False)
+        )
+        db.commit()
+        return deleted > 0
+
+
+# ---------------------------------------------------------------------------
+# ScheduleExceptions（停机日历：指定日期区间跳过定时触发）
+# ---------------------------------------------------------------------------
+
+
+def list_schedule_exceptions() -> List[models.ScheduleException]:
+    with SessionLocal() as db:
+        return (
+            db.query(models.ScheduleException)
+            .order_by(models.ScheduleException.start_date.desc(), models.ScheduleException.id.desc())
+            .all()
+        )
+
+
+def get_schedule_exception(exception_id: int) -> Optional[models.ScheduleException]:
+    with SessionLocal() as db:
+        return db.get(models.ScheduleException, exception_id)
+
+
+def create_schedule_exception(fields: Dict[str, Any]) -> models.ScheduleException:
+    with SessionLocal() as db:
+        row = models.ScheduleException(**fields)
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        return row
+
+
+def update_schedule_exception(
+    exception_id: int, fields: Dict[str, Any]
+) -> Optional[models.ScheduleException]:
+    with SessionLocal() as db:
+        row = db.get(models.ScheduleException, exception_id)
+        if row is None:
+            return None
+        for key, value in fields.items():
+            setattr(row, key, value)
+        db.commit()
+        db.refresh(row)
+        return row
+
+
+def delete_schedule_exception(exception_id: int) -> bool:
+    with SessionLocal() as db:
+        deleted = (
+            db.query(models.ScheduleException)
+            .filter(models.ScheduleException.id == exception_id)
+            .delete(synchronize_session=False)
+        )
+        db.commit()
+        return deleted > 0
+
+
+def find_downtime_exception(
+    pipeline_id: str, day
+) -> Optional[models.ScheduleException]:
+    """查某任务在某天是否落在停机日区间内，命中返回第一条（区间最早创建优先）。
+
+    scope=all 直接命中；scope=selected 时按 pipeline_ids JSON 列表判断。
+    无命中返回 None（含当天无任何停机记录的情况）。
+    """
+    with SessionLocal() as db:
+        rows = (
+            db.query(models.ScheduleException)
+            .filter(
+                models.ScheduleException.start_date <= day,
+                models.ScheduleException.end_date >= day,
+            )
+            .order_by(models.ScheduleException.start_date)
+            .all()
+        )
+
+    for row in rows:
+        if row.scope == "selected":
+            try:
+                ids = json.loads(row.pipeline_ids) if row.pipeline_ids else []
+            except (TypeError, ValueError):
+                ids = []
+            if pipeline_id not in ids:
+                continue
+        return row
+    return None

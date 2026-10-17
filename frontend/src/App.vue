@@ -38,6 +38,18 @@ const navItems: NavItem[] = [
     icon: 'flow',
   },
   {
+    labelKey: 'nav.uiTasks',
+    to: '/ui-tasks',
+    match: (path) => path.startsWith('/ui-tasks'),
+    icon: 'db',
+  },
+  {
+    labelKey: 'nav.downtime',
+    to: '/schedule-exceptions',
+    match: (path) => path.startsWith('/schedule-exceptions'),
+    icon: 'calendar',
+  },
+  {
     labelKey: 'nav.notifications',
     to: '/notifications',
     match: (path) => path.startsWith('/notifications'),
@@ -57,9 +69,17 @@ function isNavActive(item: NavItem): boolean {
   return item.match(currentPath.value)
 }
 
-/* 面包屑：控制台 / 段落 / 页标题 */
+/* 面包屑：控制台 / 段落 / 页标题（控制台与段落可点击回退） */
 const crumbSection = computed(() => (route.meta.section as string | undefined) ?? '')
 const crumbTitle = computed(() => (route.meta.title as string | undefined) ?? '')
+/* 段落对应列表页路径：按 sectionKey 匹配侧栏导航项（如 运行详情 → 流水线列表）
+   注意 meta.sectionKey 用 routes.* 命名空间，导航项 labelKey 是 nav.*，需换前缀 */
+const crumbSectionTo = computed(() => {
+  const sectionKey = route.meta.sectionKey as string | undefined
+  if (!sectionKey) return ''
+  const navKey = sectionKey.replace(/^routes\./, 'nav.')
+  return navItems.find((item) => item.labelKey === navKey)?.to ?? ''
+})
 
 /* ---------------- 主题切换 ---------------- */
 
@@ -176,6 +196,33 @@ onMounted(async () => {
             <path d="M10 21.5 A 2.2 2.2 0 0 0 14 21.5" />
           </svg>
           <svg
+            v-else-if="item.icon === 'db'"
+            class="nav-item__icon"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.7"
+            stroke-linecap="round"
+          >
+            <ellipse cx="12" cy="5.6" rx="7.4" ry="2.7" />
+            <path d="M4.6 5.6 V 18.4 A 7.4 2.7 0 0 0 19.4 18.4 V 5.6" />
+            <path d="M4.6 12 A 7.4 2.7 0 0 0 19.4 12" />
+          </svg>
+          <svg
+            v-else-if="item.icon === 'calendar'"
+            class="nav-item__icon"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.7"
+            stroke-linecap="round"
+          >
+            <rect x="3.5" y="5" width="17" height="15.5" rx="2" />
+            <path d="M3.5 9.5 H 20.5" />
+            <path d="M8 2.8 V 6.5 M16 2.8 V 6.5" />
+            <path d="M7.5 13.5 H 9.5 M11 13.5 H 13 M14.5 13.5 H 16.5 M7.5 17 H 9.5 M11 17 H 13" />
+          </svg>
+          <svg
             v-else-if="item.icon === 'gear'"
             class="nav-item__icon"
             viewBox="0 0 24 24"
@@ -210,10 +257,13 @@ onMounted(async () => {
 
       <header class="topbar">
         <div class="topbar__crumb">
-          <span class="topbar__root">{{ t('common.console') }}</span>
+          <RouterLink class="topbar__root topbar__link" to="/">{{ t('common.console') }}</RouterLink>
           <template v-if="crumbSection">
             <span class="topbar__sep">/</span>
-            <span class="topbar__section">{{ crumbSection }}</span>
+            <RouterLink v-if="crumbSectionTo" class="topbar__section topbar__link" :to="crumbSectionTo">
+              {{ crumbSection }}
+            </RouterLink>
+            <span v-else class="topbar__section">{{ crumbSection }}</span>
           </template>
           <span class="topbar__sep">/</span>
           <h1 class="topbar__title">{{ crumbTitle }}</h1>
@@ -452,6 +502,16 @@ onMounted(async () => {
 .topbar__section {
   color: var(--text-faint);
   letter-spacing: 0.04em;
+}
+
+/* 可点击的面包屑层级：hover 提亮提示可回退 */
+.topbar__link {
+  text-decoration: none;
+  transition: color var(--transition-fast);
+}
+
+.topbar__link:hover {
+  color: var(--accent);
 }
 
 .topbar__sep {

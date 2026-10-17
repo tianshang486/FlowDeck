@@ -6,12 +6,13 @@
    - 失败：醒目错误块（danger 边框 + 可展开完整 traceback）
    - 任务进度列表：点击展开任务输出数据（404 → 无输出）
    - 日志终端：全量渲染 + WS 实时追加 + 2s 轮询状态，终态收尾刷新
-   - 重新运行：原参数再 POST → 跳新 run
+   - 重跑/断点续跑：服务端复用原 run 参数快照（source_run_id 追溯），
+     确认弹窗展示原 run 上下文 + 写库风险警示
    ============================================================ */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { getRun, getPipeline, runPipeline } from '../api/client'
+import { getRun, getPipeline, rerunRun } from '../api/client'
 import type { PipelineDetail, RunDetail } from '../api/types'
 import { useAppStore } from '../stores/app'
 import { useToast } from '../components/Toast'
@@ -20,6 +21,7 @@ import Card from '../components/Card.vue'
 import Empty from '../components/Empty.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import Btn from '../components/Btn.vue'
+import Modal from '../components/Modal.vue'
 import Spinner from '../components/Spinner.vue'
 import PrettyJson from '../components/pipeline/PrettyJson.vue'
 import TaskRunList from '../components/pipeline/TaskRunList.vue'
@@ -167,20 +169,41 @@ const inputParams = computed<Record<string, unknown> | null>(() => {
 function reasonText(reason: string | null): string {
   if (reason === 'scheduled') return t('run.reasonScheduled')
   if (reason === 'api') return t('run.reasonApi')
+  if (reason === 'backfill') return t('run.reasonBackfill')
+  if (reason === 'rerun') return t('run.reasonRerun')
   return reason ?? '—'
 }
 
-/* ---------------- 重新运行 ---------------- */
+/* ---------------- 重跑 / 断点续跑 ---------------- */
 
 const rerunBusy = ref(false)
+const rerunModalOpen = ref(false)
+const rerunMode = ref<'full' | 'resume'>('full')
 
-async function rerun(): Promise<void> {
+/** 原运行中首个失败（非成功）任务：断点续跑的起点 */
+const firstFailedTaskRun = computed(() => {
+  const list = run.value?.task_runs ?? []
+  return list.find((tr) => tr.status !== 'succeeded') ?? null
+})
+
+/** 断点续跑仅在多任务 pipeline 且存在失败任务时有意义 */
+const canResume = computed(
+  () => (run.value?.task_runs.length ?? 0) > 1 && firstFailedTaskRun.value !== null,
+)
+
+function openRerunModal(mode: 'full' | 'resume'): void {
+  rerunMode.value = mode
+  rerunModalOpen.value = true
+}
+
+async function confirmRerun(): Promise<void> {
   const current = run.value
   if (!current) return
   rerunBusy.value = true
   try {
-    const result = await runPipeline(current.pipeline_id, inputParams.value)
+    const result = await rerunRun(current.id, { resume: rerunMode.value === 'resume' })
     toast.success(t('run.rerunTriggered', { id: result.run_id }))
+    rerunModalOpen.value = false
     void router.push(`/runs/${result.run_id}`)
   } catch (error) {
     toast.error((error as Error).message || t('run.rerunFailed'))
@@ -238,7 +261,12 @@ async function rerun(): Promise<void> {
                 <span v-if="isLive" class="head__elapsed-live">LIVE</span>
               </span>
             </div>
-            <Btn size="sm" :loading="rerunBusy" @click="rerun">{{ t('run.rerun') }}</Btn>
+            <div class="head__actions">
+              <Btn v-if="canResume" size="sm" :loading="rerunBusy" @click="openRerunModal('resume')">
+                {{ t('run.resume') }}
+              </Btn>
+              <Btn size="sm" variant="primary" :loading="rerunBusy" @click="openRerunModal('full')">{{ t('run.rerun') }}</Btn>
+            </div>
           </div>
         </div>
 
@@ -261,6 +289,12 @@ async function rerun(): Promise<void> {
           <div class="meta-cell">
             <span class="meta-cell__label">{{ t('pipelines.colPipeline') }}</span>
             <code class="meta-cell__value meta-cell__value--mono">{{ run.pipeline_id }}</code>
+          </div>
+          <div v-if="run.source_run_id" class="meta-cell">
+            <span class="meta-cell__label">{{ t('run.sourceRunId') }}</span>
+            <RouterLink class="meta-cell__link" :to="`/runs/${run.source_run_id}`">
+              #{{ run.source_run_id }}
+            </RouterLink>
           </div>
         </div>
 
@@ -319,6 +353,44 @@ async function rerun(): Promise<void> {
         :active="isLive"
         class="terminal"
       />
+
+      <!-- ======== 重跑 / 断点续跑确认弹窗（写库风险警示） ======== -->
+      <Modal :open="rerunModalOpen" :title="rerunMode === 'resume' ? t('run.resumeModalTitle') : t('run.rerunModalTitle')" @close="rerunModalOpen = false">
+        <div class="rerun-modal">
+          <p class="rerun-modal__warn">
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 2 L14.5 13.5 H1.5 Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+              <path d="M8 6.5 V9.5 M8 11.4 V11.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            </svg>
+            {{ t('run.rerunRiskWarn') }}
+          </p>
+          <div class="rerun-modal__ctx">
+            <div class="rerun-modal__row">
+              <span class="rerun-modal__label">{{ t('pipelines.colPipeline') }}</span>
+              <code>{{ run.pipeline_id }}</code>
+            </div>
+            <div class="rerun-modal__row">
+              <span class="rerun-modal__label">{{ t('common.startTime') }}</span>
+              <span>{{ formatDateTime(run.start_time) }}</span>
+            </div>
+            <div class="rerun-modal__row">
+              <span class="rerun-modal__label">{{ t('run.inputParams') }}</span>
+              <span>{{ inputParams ? JSON.stringify(inputParams) : t('common.manual') }}</span>
+            </div>
+            <div v-if="rerunMode === 'resume' && firstFailedTaskRun" class="rerun-modal__row">
+              <span class="rerun-modal__label">{{ t('run.resumeFromLabel') }}</span>
+              <code>{{ firstFailedTaskRun.task_id }}</code>
+            </div>
+          </div>
+          <p class="rerun-modal__hint">{{ rerunMode === 'resume' ? t('run.resumeHint') : t('run.rerunHint') }}</p>
+        </div>
+        <template #footer>
+          <Btn size="sm" @click="rerunModalOpen = false">{{ t('common.cancel') }}</Btn>
+          <Btn size="sm" variant="danger" :loading="rerunBusy" @click="confirmRerun">
+            {{ rerunMode === 'resume' ? t('run.confirmResume') : t('run.confirmRerun') }}
+          </Btn>
+        </template>
+      </Modal>
     </template>
   </div>
 </template>
@@ -446,6 +518,11 @@ async function rerun(): Promise<void> {
   gap: 12px;
 }
 
+.head__actions {
+  display: flex;
+  gap: 8px;
+}
+
 .head__elapsed {
   display: flex;
   flex-direction: column;
@@ -527,6 +604,78 @@ async function rerun(): Promise<void> {
 
 .meta-cell__value--mono {
   color: var(--info);
+}
+
+.meta-cell__link {
+  color: var(--info);
+  text-decoration: none;
+}
+
+.meta-cell__link:hover {
+  text-decoration: underline;
+}
+
+/* ---------------- 重跑确认弹窗 ---------------- */
+.rerun-modal {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.rerun-modal__warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid rgba(240, 85, 77, 0.4);
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.rerun-modal__warn svg {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+}
+
+.rerun-modal__ctx {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  background: var(--surface-2);
+}
+
+.rerun-modal__row {
+  display: flex;
+  gap: 10px;
+  font-size: 12.5px;
+  min-width: 0;
+}
+
+.rerun-modal__label {
+  flex: none;
+  width: 72px;
+  color: var(--text-faint);
+}
+
+.rerun-modal__row code,
+.rerun-modal__row span:last-child {
+  font-family: var(--font-mono);
+  color: var(--text);
+  word-break: break-all;
+}
+
+.rerun-modal__hint {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.6;
 }
 
 /* 输入参数折叠 */

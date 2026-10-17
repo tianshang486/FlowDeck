@@ -29,6 +29,7 @@ import StatusBadge from '../components/StatusBadge.vue'
 import Btn from '../components/Btn.vue'
 import Spinner from '../components/Spinner.vue'
 import Modal from '../components/Modal.vue'
+import DatePickerField from '../components/DatePickerField.vue'
 
 const router = useRouter()
 const appStore = useAppStore()
@@ -138,11 +139,19 @@ const pauseDialog = ref<{
 const pauseBusy = ref(false)
 const pauseAffected = computed(() => pauseDialog.value.ids.length)
 
-/** datetime-local 默认值：当前时间 +1 小时（浏览器本地墙钟） */
+/** 默认恢复时间：当前时间 +1 小时（服务器/浏览器本地墙钟，空格分隔由 DatePickerField 提交） */
 function defaultResumeAt(): string {
   const target = new Date(Date.now() + 60 * 60 * 1000)
   const pad = (n: number) => String(n).padStart(2, '0')
-  return `${target.getFullYear()}-${pad(target.getMonth() + 1)}-${pad(target.getDate())}T${pad(target.getHours())}:${pad(target.getMinutes())}`
+  return `${target.getFullYear()}-${pad(target.getMonth() + 1)}-${pad(target.getDate())} ${pad(target.getHours())}:${pad(target.getMinutes())}`
+}
+
+/** 恢复日期只能选今天及以后（面板粒度到「日」，当天内的过去时间由后端校验兜底） */
+function isDateDisabled(ts: number): boolean {
+  const d = new Date(ts)
+  const today = new Date()
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
+    < new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime()
 }
 
 function openPauseDialog(ids: string[]): void {
@@ -535,15 +544,14 @@ function onRowClick(pipeline: PipelineListItem): void {
         </label>
 
         <div v-if="pauseDialog.mode === 'until'" class="pause-dialog__time">
-          <label class="pause-dialog__time-label" for="pause-resume-at">
+          <span class="pause-dialog__time-label">
             {{ t('pipelines.pauseResumeAtLabel') }}
-          </label>
-          <input
-            id="pause-resume-at"
+          </span>
+          <DatePickerField
             v-model="pauseDialog.resumeAt"
-            type="datetime-local"
-            class="fd-input fd-input--surface fd-input--mono pause-dialog__input"
-            :min="defaultResumeAt()"
+            type="datetime"
+            :is-date-disabled="isDateDisabled"
+            class="pause-dialog__input"
           />
         </div>
       </div>
@@ -741,7 +749,7 @@ function onRowClick(pipeline: PipelineListItem): void {
 }
 
 .col-desc {
-  width: auto;
+  width: 300px;
 }
 
 .col-status {
@@ -757,7 +765,7 @@ function onRowClick(pipeline: PipelineListItem): void {
 }
 
 .col-triggers {
-  width: 150px;
+  width: auto;
 }
 
 .col-actions {

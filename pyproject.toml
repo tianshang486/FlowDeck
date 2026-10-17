@@ -15,6 +15,9 @@ dependencies = [
     "pydantic-settings>=2.3",
     "pyyaml>=6.0",
     "httpx>=0.27.0",
+    # UI SQL/存储过程任务（界面定义、存 DB）执行需要 pyodbc；
+    # 运行还需目标数据库的 ODBC Driver（如 ODBC Driver 17 for SQL Server）
+    "pyodbc>=5.0",
 ]
 
 [project.scripts]

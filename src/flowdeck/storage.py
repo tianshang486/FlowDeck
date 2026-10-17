@@ -72,6 +72,11 @@ def read_task_data(run_id: int, task_id: str) -> Optional[Any]:
         return json.load(f)
 
 
+def has_task_data(run_id: int, task_id: str) -> bool:
+    """任务输出文件是否存在（断点续跑前校验上游产物可用）。"""
+    return _task_data_file(run_id, task_id).is_file()
+
+
 def delete_run_artifacts(run_id: int) -> None:
     """删除单个 run 的全部文件产物（日志文件 + 数据目录）。"""
     get_logs_filename(run_id).unlink(missing_ok=True)

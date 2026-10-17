@@ -3,13 +3,15 @@
 用法：d:/py/FlowDeck/.venv/Scripts/python.exe scripts/verify_api.py
 
 覆盖：进程内 TestClient 全契约端点（含 WebSocket 实时日志、pause→SKIPPED、
-notifications CRUD 与 yaml 保护、SPA fallback）、uvicorn 子进程冒烟。
+notifications CRUD 与 yaml 保护、SPA fallback、UI 任务 CRUD/预览/校验、
+run 重跑与断点续跑）、uvicorn 子进程冒烟。
 """
 
 import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -68,6 +70,7 @@ import flowdeck  # noqa: E402
 from flowdeck import Trigger, register_pipeline, task  # noqa: E402
 from flowdeck.database import repository  # noqa: E402
 from flowdeck.logger import get_logger  # noqa: E402
+from flowdeck.orchestrator import orchestrator  # noqa: E402
 
 RESULTS = {"pass": 0, "fail": 0}
 FAILURES = []
@@ -121,6 +124,19 @@ register_pipeline(id="manual_params", tasks=[ws_loop], params=DemoParams)
 register_pipeline(id="always_fail", tasks=[boom])
 
 
+@task
+def chain_step1():
+    return {"step": 1}
+
+
+@task
+def chain_step2():
+    raise RuntimeError("chain boom for resume verify")
+
+
+register_pipeline(id="resume_chain", tasks=[chain_step1, chain_step2])
+
+
 def wait_status(client, run_id, statuses, timeout=25):
     deadline = time.time() + timeout
     run = {}
@@ -154,7 +170,8 @@ def test_pipelines_list(client):
     check("返回 pipelines 键", "pipelines" in data)
     items = data.get("pipelines", [])
     ids = {p.get("id") for p in items}
-    check("包含 3 个测试 pipeline", ids == {"cron_seconds", "manual_params", "always_fail"}, str(ids))
+    check("包含 4 个测试 pipeline",
+          ids == {"cron_seconds", "manual_params", "always_fail", "resume_chain"}, str(ids))
 
     expected_keys = {
         "id", "name", "description", "task_count", "has_params",
@@ -380,6 +397,72 @@ def test_system(client):
     check("PUT 非法 display_tz 422", r.status_code == 422, f"got {r.status_code}")
     client.put("/api/system/settings", json={"display_tz": "server"})
 
+    # expected_utc_offset（时区校验期望偏移入库）
+    r = client.get("/api/system/settings")
+    check("settings 含 expected_utc_offset/allowed_origins/auth/startup_config",
+          {"expected_utc_offset", "allowed_origins", "auth", "startup_config"} <= set(r.json()), r.text[:160])
+    check("startup_config 含 database_url/storage_dir",
+          {"database_url", "storage_dir"} <= set(r.json().get("startup_config", {})), r.text[:160])
+    _orig_offset = r.json().get("expected_utc_offset") or ""
+
+    r = client.put("/api/system/settings", json={"expected_utc_offset": "+08:00"})
+    check("PUT expected_utc_offset=+08:00 生效",
+          r.status_code == 200 and r.json().get("expected_utc_offset") == "+08:00", r.text[:120])
+    r = client.put("/api/system/settings", json={"expected_utc_offset": "8小时"})
+    check("PUT 非法 offset 422", r.status_code == 422, f"got {r.status_code}")
+    r = client.put("/api/system/settings", json={"expected_utc_offset": ""})
+    check("PUT 空串 offset（关闭检测）生效",
+          r.status_code == 200 and r.json().get("expected_utc_offset") == "", r.text[:120])
+    client.put("/api/system/settings", json={"expected_utc_offset": _orig_offset})
+
+    # allowed_origins（CORS 入库；去空白/去重/跳空行）
+    r = client.put(
+        "/api/system/settings",
+        json={"allowed_origins": ["http://localhost:8655", " https://a.example.com ", "http://localhost:8655", ""]},
+    )
+    check("PUT allowed_origins 规范化（trim+去重+跳空行）",
+          r.status_code == 200
+          and r.json().get("allowed_origins") == ["http://localhost:8655", "https://a.example.com"],
+          r.text[:200])
+    r = client.put("/api/system/settings", json={"allowed_origins": ["ftp://x"]})
+    check("PUT 非法来源 422", r.status_code == 422, f"got {r.status_code}")
+    r = client.put("/api/system/settings", json={"allowed_origins": ["  ", ""]})
+    check("PUT 全空白来源 422", r.status_code == 422, f"got {r.status_code}")
+
+    # auth（Basic 认证入库：密码不回显、不传密码沿用、关闭保留凭证）
+    r = client.put("/api/system/settings", json={"auth": {"enabled": True, "username": "u1"}})
+    check("启用认证缺密码 422", r.status_code == 422, f"got {r.status_code}")
+    r = client.put(
+        "/api/system/settings", json={"auth": {"enabled": True, "username": "u1", "password": "p1"}}
+    )
+    auth = r.json().get("auth", {})
+    check("启用认证生效 source=db", r.status_code == 200 and auth.get("enabled") is True
+          and auth.get("username") == "u1" and auth.get("source") == "db", r.text[:160])
+    check("密码不回显（has_password=true）", auth.get("has_password") is True and "p1" not in r.text, r.text[:200])
+    # 启用后所有请求需要凭证：带 Basic 凭证继续操作
+    r = client.put("/api/system/settings", json={"auth": {"enabled": True, "username": "u2"}},
+                   auth=("u1", "p1"))
+    auth = r.json().get("auth", {})
+    check("不传密码沿用已存密码", r.status_code == 200 and auth.get("username") == "u2"
+          and auth.get("has_password") is True, r.text[:160])
+    r = client.put("/api/system/settings", json={"auth": {"enabled": False}}, auth=("u2", "p1"))
+    auth = r.json().get("auth", {})
+    check("关闭认证保留凭证", r.status_code == 200 and auth.get("enabled") is False
+          and auth.get("has_password") is True, r.text[:160])
+    # 关闭状态下无需凭证即可访问，且仍可更新配置（凭证保留在 DB）
+    r = client.put("/api/system/settings", json={"auth": {"enabled": False, "username": "u3", "password": "p3"}})
+    check("关闭状态下无需凭证", r.status_code == 200, f"got {r.status_code}")
+    check("关闭态 username 仍更新", r.json().get("auth", {}).get("username") == "u3", r.text[:160])
+    # 清理 DB 认证配置行，恢复 source=none，避免影响后续用例
+    from flowdeck.database import models
+    with repository.SessionLocal() as db:
+        db.query(models.AppSetting).filter(
+            models.AppSetting.key == repository.SETTING_AUTH_CONFIG
+        ).delete()
+        db.commit()
+    r = client.get("/api/system/settings")
+    check("删除 DB 行后 auth.source=none", r.json().get("auth", {}).get("source") == "none", r.text[:160])
+
     r = client.post("/api/system/cleanup")
     check("POST /api/system/cleanup 200", r.status_code == 200, r.text[:160])
     data = r.json()
@@ -560,6 +643,302 @@ def test_subprocess() -> None:
             proc.kill()
 
 
+def test_ui_pipelines(client):
+    print("== UI 任务：CRUD / 预览 / 校验 / 热注册 ==")
+    from flowdeck.config import settings
+
+    settings.datasources["api_ds"] = "mssql://verify/api-ds"
+
+    r = client.get("/api/ui-pipelines/datasources")
+    check("GET datasources 200 且只含名称",
+          r.status_code == 200 and r.json() == {"datasources": ["api_ds"]}, r.text[:120])
+
+    # 预览渲染（不连库）
+    r = client.post("/api/ui-pipelines/preview",
+                    json={"task_type": "sql", "sql_text": "SELECT '${data_date}'"})
+    check("preview 200", r.status_code == 200, r.text[:160])
+    check("preview 渲染出 T-1 日期且无残留占位符",
+          "${" not in r.json().get("script", "")
+          and re.search(r"SELECT '\d{4}-\d{2}-\d{2}'", r.json().get("script", "")),
+          r.text[:160])
+    r = client.post("/api/ui-pipelines/preview", json={"task_type": "sql", "sql_text": "${nope}"})
+    check("preview 未知变量 422", r.status_code == 422, r.text[:160])
+
+    body = {
+        "id": "api_ui_task",
+        "name": "API 界面任务",
+        "task_type": "sql",
+        "sql_text": "UPDATE t SET x = 1 WHERE d = '${data_date}'",
+        "datasource": "api_ds",
+        "cron": "0 7 * * *",
+        "enabled": True,
+    }
+    r = client.post("/api/ui-pipelines", json=body)
+    check("create 200", r.status_code == 200, r.text[:200])
+    check("create 返回 registered=true", r.json().get("registered") is True, r.text[:200])
+    check("create 后定时 job 已注册（热注册）",
+          any(j.id == "api_ui_task__api_ui_task_trigger" for j in orchestrator.scheduler.get_jobs()),
+          str([j.id for j in orchestrator.scheduler.get_jobs() if j.id.startswith("api_ui")]))
+
+    r = client.get("/api/ui-pipelines")
+    row = next((i for i in r.json().get("items", []) if i["id"] == "api_ui_task"), None)
+    check("list 含新任务且字段齐全",
+          row is not None
+          and {"id", "name", "task_type", "sql_text", "datasource", "cron",
+               "enabled", "updated_at", "registered"} <= set(row),
+          str(row)[:220])
+    check("UI 任务同时出现在通用 pipelines 列表",
+          any(p["id"] == "api_ui_task" for p in client.get("/api/pipelines").json()["pipelines"]))
+
+    # 业务校验分支
+    check("create 未知数据源 422",
+          client.post("/api/ui-pipelines", json={**body, "id": "api_ui_bad1", "datasource": "nope"}).status_code == 422)
+    check("create 非法 cron 422",
+          client.post("/api/ui-pipelines", json={**body, "id": "api_ui_bad2", "cron": "not a cron"}).status_code == 422)
+    check("create 非法 id 422",
+          client.post("/api/ui-pipelines", json={**body, "id": "1bad"}).status_code == 422)
+    check("create __ 前缀 id 422（系统保留）",
+          client.post("/api/ui-pipelines", json={**body, "id": "__reserved"}).status_code == 422)
+    check("create 空 sql 422",
+          client.post("/api/ui-pipelines", json={**body, "id": "api_ui_bad3", "sql_text": "  "}).status_code == 422)
+    check("create 重复 id 422", client.post("/api/ui-pipelines", json=body).status_code == 422)
+    check("create 与代码 pipeline 冲突 422",
+          client.post("/api/ui-pipelines", json={**body, "id": "cron_seconds"}).status_code == 422)
+
+    # 更新 → 热重建（cron 撤销）
+    r = client.put("/api/ui-pipelines/api_ui_task",
+                   json={**body, "id": None, "name": "改名任务", "cron": None})
+    check("update 200 且改名", r.status_code == 200 and r.json()["name"] == "改名任务", r.text[:200])
+    check("update 后 cron job 已撤销",
+          not any(j.id.startswith("api_ui_task__") for j in orchestrator.scheduler.get_jobs()),
+          str([j.id for j in orchestrator.scheduler.get_jobs() if j.id.startswith("api_ui")]))
+
+    # 补数校验分支（不实际执行，避免连接假数据源）
+    r = client.post("/api/ui-pipelines/api_ui_task/backfill",
+                    json={"start_date": "2026-10-02", "end_date": "2026-10-01"})
+    check("backfill 区间倒置 422", r.status_code == 422, r.text[:160])
+    r = client.post("/api/ui-pipelines/api_ui_task/backfill",
+                    json={"start_date": "2026-01-01", "end_date": "2026-06-01"})
+    check("backfill 超 90 天上限 422", r.status_code == 422, r.text[:160])
+    r = client.post("/api/ui-pipelines/nope/backfill",
+                    json={"start_date": "2026-10-01", "end_date": "2026-10-01"})
+    check("backfill 未知任务 404", r.status_code == 404, r.text[:160])
+
+    # 停用 → registered=false → backfill 422
+    r = client.put("/api/ui-pipelines/api_ui_task",
+                   json={**body, "id": None, "name": "改名任务", "cron": None, "enabled": False})
+    check("update 停用后 registered=false", r.status_code == 200 and r.json().get("registered") is False, r.text[:200])
+    r = client.post("/api/ui-pipelines/api_ui_task/backfill",
+                    json={"start_date": "2026-10-01", "end_date": "2026-10-01"})
+    check("停用任务 backfill 422", r.status_code == 422, r.text[:160])
+
+    # 删除 → DB 与调度器同步移除
+    check("delete 未知任务 404", client.delete("/api/ui-pipelines/nope").status_code == 404)
+    r = client.delete("/api/ui-pipelines/api_ui_task")
+    check("delete 200", r.status_code == 200, r.text[:120])
+    check("delete 后 list 移除且通用 pipelines 同步移除",
+          all(i["id"] != "api_ui_task" for i in client.get("/api/ui-pipelines").json()["items"])
+          and not any(p["id"] == "api_ui_task" for p in client.get("/api/pipelines").json()["pipelines"]))
+
+
+def test_schedule_exceptions(client):
+    print("== 停机日历：CRUD / 校验 / 定时拦截 ==")
+    from datetime import date
+
+    today = date.today().strftime("%Y-%m-%d")
+    payload = {
+        "start_date": today,
+        "end_date": today,
+        "reason": "verify_downtime",
+        "scope": "all",
+    }
+    r = client.post("/api/schedule-exceptions", json=payload)
+    check("create 单日 200", r.status_code == 200, r.text[:160])
+    created = r.json()
+    check("create 返回字段",
+          {"id", "start_date", "end_date", "reason", "scope", "pipeline_ids"} <= set(created),
+          str(created))
+    exc_id = created.get("id")
+
+    check("list 含新记录",
+          any(i["id"] == exc_id for i in client.get("/api/schedule-exceptions").json()["items"]))
+
+    r = client.post("/api/schedule-exceptions",
+                    json={**payload, "start_date": "2026-10-02", "end_date": "2026-10-01"})
+    check("区间倒置 422", r.status_code == 422, r.text[:120])
+    r = client.post("/api/schedule-exceptions", json={**payload, "start_date": "bad"})
+    check("非法日期 422", r.status_code == 422, f"got {r.status_code}")
+    r = client.post("/api/schedule-exceptions", json={**payload, "scope": "selected"})
+    check("selected 无任务列表 422", r.status_code == 422, r.text[:120])
+    r = client.post("/api/schedule-exceptions",
+                    json={**payload, "scope": "selected", "pipeline_ids": ["cron_seconds"]})
+    check("selected 带任务列表 200", r.status_code == 200, r.text[:120])
+    client.delete(f"/api/schedule-exceptions/{r.json()['id']}")
+
+    def succeeded_count():
+        return client.get(
+            "/api/runs", params={"pipeline_id": "cron_seconds", "status": "succeeded", "page_size": 1}
+        ).json()["total"]
+
+    # 定时拦截：scope=all 命中当天 → 每秒触发的 cron_seconds 产生 SKIPPED（error 含原因）
+    time.sleep(2.5)
+    r = client.get("/api/runs",
+                   params={"pipeline_id": "cron_seconds", "status": "skipped", "page_size": 50})
+    downtime_skipped = [i for i in r.json()["items"]
+                        if "downtime calendar: verify_downtime" in (i.get("error") or "")]
+    check("停机日内定时触发 SKIPPED（error 注明原因）",
+          len(downtime_skipped) >= 1, f"total={r.json()['total']}")
+
+    # 手动运行不受停机日影响
+    r = client.post("/api/pipelines/manual_params/run", json={})
+    manual = wait_status(client, r.json()["run_id"], {"succeeded", "failed"})
+    check("手动运行不受停机日影响", manual.get("status") == "succeeded", str(manual.get("status")))
+
+    # 删除后定时恢复（每秒触发的 succeeded 数量回增）
+    check("delete 未知 404", client.delete("/api/schedule-exceptions/999999").status_code == 404)
+    check("delete 200", client.delete(f"/api/schedule-exceptions/{exc_id}").status_code == 200)
+    before = succeeded_count()
+    time.sleep(1.8)
+    check("删除停机日后定时恢复 SUCCEEDED", succeeded_count() > before,
+          f"{before} -> {succeeded_count()}")
+
+    # scope=selected 不影响未列入的任务
+    r = client.post("/api/schedule-exceptions",
+                    json={**payload, "reason": "only_selected", "scope": "selected",
+                          "pipeline_ids": ["always_fail"]})
+    sel_id = r.json()["id"]
+    before = succeeded_count()
+    time.sleep(2.5)
+    after = succeeded_count()
+    if after <= before:
+        recent = client.get("/api/runs",
+                            params={"pipeline_id": "cron_seconds", "page_size": 6}).json()["items"]
+        probe = [(i["status"], (i.get("error") or "")[:60]) for i in recent]
+        print(f"  [PROBE] 当前停机记录: "
+              f"{[(i['id'], i['scope'], i['pipeline_ids']) for i in client.get('/api/schedule-exceptions').json()['items']]}")
+        print(f"  [PROBE] cron_seconds 最近 run: {probe}")
+    check("scope=selected 未列入任务正常执行", after > before,
+          f"{before} -> {after}")
+    client.delete(f"/api/schedule-exceptions/{sel_id}")
+
+
+def test_ui_pipeline_schedules(client):
+    print("== UI 任务 schedule 配置（cron 列表/interval/date） ==")
+    from flowdeck.config import settings
+
+    if "api_ds" not in settings.datasources:
+        settings.datasources["api_ds"] = "mssql://verify/api-ds"
+
+    base = {
+        "name": "schedule 形态任务",
+        "task_type": "sql",
+        "sql_text": "SELECT 1",
+        "datasource": "api_ds",
+        "enabled": True,
+    }
+
+    # cron 列表 → 两个独立 trigger
+    r = client.post("/api/ui-pipelines", json={
+        **base, "id": "ui_sched_crons",
+        "schedule": {"type": "cron", "cron": ["0 7 * * *", "0 8 * * *"]}})
+    check("create cron 列表 200", r.status_code == 200, r.text[:200])
+    jobs = [j.id for j in orchestrator.scheduler.get_jobs() if j.id.startswith("ui_sched_crons__")]
+    check("cron 列表注册 2 个 job",
+          f"ui_sched_crons__ui_sched_crons_trigger_1" in jobs
+          and f"ui_sched_crons__ui_sched_crons_trigger_2" in jobs, str(jobs))
+
+    # interval
+    r = client.post("/api/ui-pipelines", json={
+        **base, "id": "ui_sched_interval", "schedule": {"type": "interval", "minutes": 30}})
+    check("create interval 200", r.status_code == 200, r.text[:200])
+    jobs = [j.id for j in orchestrator.scheduler.get_jobs() if j.id.startswith("ui_sched_interval__")]
+    check("interval 注册 1 个 job", len(jobs) == 1, str(jobs))
+
+    # date 一次性
+    r = client.post("/api/ui-pipelines", json={
+        **base, "id": "ui_sched_date",
+        "schedule": {"type": "date", "run_at": "2027-01-01 09:00:00"}})
+    check("create date 200", r.status_code == 200, r.text[:200])
+    jobs = [j.id for j in orchestrator.scheduler.get_jobs() if j.id.startswith("ui_sched_date__")]
+    check("date 注册 1 个 job", len(jobs) == 1, str(jobs))
+
+    # 回读 schedule 字段
+    row = next(i for i in client.get("/api/ui-pipelines").json()["items"]
+               if i["id"] == "ui_sched_interval")
+    check("list 回读 schedule", row.get("schedule") == {"type": "interval", "minutes": 30}, str(row.get("schedule")))
+
+    # 校验分支
+    r = client.post("/api/ui-pipelines", json={**base, "id": "ui_sched_bad1",
+                                               "schedule": {"type": "interval"}})
+    check("interval 缺参数 422", r.status_code == 422, r.text[:160])
+    r = client.post("/api/ui-pipelines", json={**base, "id": "ui_sched_bad2",
+                                               "schedule": {"type": "date"}})
+    check("date 缺 run_at 422", r.status_code == 422, r.text[:160])
+    r = client.post("/api/ui-pipelines", json={**base, "id": "ui_sched_bad3",
+                                               "schedule": {"type": "monthly"}})
+    check("未知类型 422", r.status_code == 422, r.text[:160])
+    r = client.post("/api/ui-pipelines", json={**base, "id": "ui_sched_bad4",
+                                               "schedule": {"type": "cron", "cron": "0 7 * * *"},
+                                               "cron": "0 9 * * *"})
+    check("schedule 与 cron 同时提供 422", r.status_code == 422, r.text[:160])
+
+    for pid in ("ui_sched_crons", "ui_sched_interval", "ui_sched_date"):
+        client.delete(f"/api/ui-pipelines/{pid}")
+    remaining = [i["id"] for i in client.get("/api/ui-pipelines").json()["items"]
+                 if i["id"].startswith("ui_sched_")]
+    check("清理后无残留", not remaining, str(remaining))
+
+
+def test_rerun_endpoint(client):
+    print("== 运行历史重跑 / 断点续跑 ==")
+    check("rerun 未知 run 404", client.post("/api/runs/99999999/rerun", json={}).status_code == 404)
+
+    # 整条重跑失败 run（always_fail 单任务必失败）
+    r = client.post("/api/pipelines/always_fail/run", json={})
+    src_id = r.json()["run_id"]
+    wait_status(client, src_id, {"failed"})
+    r = client.post(f"/api/runs/{src_id}/rerun", json={"resume": False})
+    check("rerun 失败 run 200", r.status_code == 200, r.text[:160])
+    data = r.json()
+    check("rerun 返回 run_id 且 resume_from=None",
+          isinstance(data.get("run_id"), int) and data.get("resume_from") is None, str(data))
+    rerun_detail = client.get(f"/api/runs/{data['run_id']}").json()
+    check("rerun run reason=rerun + source_run_id 追溯",
+          rerun_detail.get("reason") == "rerun" and rerun_detail.get("source_run_id") == src_id,
+          str({k: rerun_detail.get(k) for k in ("reason", "source_run_id")}))
+    wait_status(client, data["run_id"], {"failed"})
+
+    # 断点续跑：两任务链 t1 成功 t2 失败 → 从 boom2 续跑
+    r = client.post("/api/pipelines/resume_chain/run", json={})
+    chain_src = r.json()["run_id"]
+    wait_status(client, chain_src, {"failed"})
+    r = client.post(f"/api/runs/{chain_src}/rerun", json={"resume": True})
+    check("resume 失败 run 200 且 resume_from=chain_step2",
+          r.status_code == 200 and r.json().get("resume_from") == "chain_step2", r.text[:160])
+    resume_id = r.json()["run_id"]
+    wait_status(client, resume_id, {"succeeded", "failed"})
+    detail = client.get(f"/api/runs/{resume_id}").json()
+    statuses = [(t.get("task_id"), t.get("status")) for t in detail.get("task_runs", [])]
+    check("resume run：t1 SKIPPED（复用输出）、t2 真实执行",
+          statuses == [("chain_step1", "skipped"), ("chain_step2", "failed")], str(statuses))
+    check("resume run reason=rerun + source_run_id=原 run",
+          detail.get("reason") == "rerun" and detail.get("source_run_id") == chain_src,
+          str({k: detail.get(k) for k in ("reason", "source_run_id")}))
+
+    # 全成功 run 的 resume → 422（没有失败任务）
+    r = client.post("/api/pipelines/manual_params/run", json={})
+    ok_id = r.json()["run_id"]
+    wait_status(client, ok_id, {"succeeded"})
+    r = client.post(f"/api/runs/{ok_id}/rerun", json={"resume": True})
+    check("全成功 run resume 422", r.status_code == 422, r.text[:160])
+
+    # 整条重跑成功 run
+    r = client.post(f"/api/runs/{ok_id}/rerun", json={"resume": False})
+    check("rerun 成功 run 200", r.status_code == 200, r.text[:160])
+    rerun_ok = wait_status(client, r.json()["run_id"], {"succeeded", "failed"})
+    check("rerun 成功 run 最终 SUCCEEDED", rerun_ok.get("status") == "succeeded", str(rerun_ok.get("status")))
+
+
 def test_cleanup_full_wipe(client):
     """days=0 全量清空（初始化语义）。放最后跑：会删光全部 runs，影响依赖历史的用例。"""
     print("== cleanup days=0 全量清空 ==")
@@ -592,6 +971,10 @@ def main() -> int:
             test_next_runs_and_stats(client)
             test_dashboard(client)
             test_notifications(client)
+            test_ui_pipelines(client)
+            test_schedule_exceptions(client)
+            test_ui_pipeline_schedules(client)
+            test_rerun_endpoint(client)
             test_spa_fallback(client)
             test_cleanup_full_wipe(client)
         test_subprocess()

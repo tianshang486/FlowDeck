@@ -202,12 +202,12 @@ tbody tr:hover {
   background: var(--surface-2);
 }
 
-/* ---- 页面容器 ---- */
+/* ---- 页面容器 ----
+   控制台为数据密集型应用，采用全宽流体布局（对齐 Grafana/Datadog 惯例），
+   大屏仅留固定边距，不居中限宽——避免宽屏两侧大量留白而核心区拥挤 */
 .page {
   width: 100%;
-  max-width: var(--content-max);
-  margin: 0 auto;
-  padding: 24px 28px 48px;
+  padding: 24px 32px 48px;
 }
 
 /* ---- 揭示动画（staggered）：配合 --fd-i 序号变量 ---- */

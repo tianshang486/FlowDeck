@@ -123,6 +123,8 @@ export interface Run {
   end_time: string | null
   duration: number | null
   reason: string | null
+  /** 重跑/断点续跑来源 run id（非重跑运行时为 null/缺省） */
+  source_run_id?: number | null
   input_params?: Record<string, unknown> | string | null
   error: string | null
 }
@@ -156,6 +158,90 @@ export interface RunsQuery {
 export interface RunsPage {
   items: Run[]
   total: number
+}
+
+/* ---------------- UI Pipelines（界面定义的 SQL/存储过程任务） ---------------- */
+
+export type UiTaskType = 'sql' | 'procedure'
+
+/** GET /api/ui-pipelines 条目（含 registered 运行态标记） */
+export interface UiPipeline {
+  id: string
+  name: string
+  description: string | null
+  task_type: UiTaskType
+  sql_text: string
+  params: Record<string, unknown> | null
+  datasource: string
+  cron: string | null
+  schedule: Record<string, unknown> | null
+  timeout_seconds: number | null
+  retries: number
+  retry_delay: number
+  enabled: boolean
+  updated_at: string
+  registered: boolean
+}
+
+/** POST/PUT /api/ui-pipelines 输入（创建需 id，更新无需） */
+export interface UiPipelineInput {
+  id?: string
+  name: string
+  description?: string | null
+  task_type: UiTaskType
+  sql_text: string
+  params?: Record<string, unknown> | null
+  datasource: string
+  cron?: string | null
+  schedule?: Record<string, unknown> | null
+  timeout_seconds?: number | null
+  retries?: number
+  retry_delay?: number
+  enabled?: boolean
+}
+
+/** 通用调度配置（schedule 字段）：cron / interval / date 三型 */
+export type ScheduleConfig =
+  | { type: 'cron'; cron: string | string[] }
+  | { type: 'interval' } & Record<string, number>
+  | { type: 'date'; run_at: string }
+
+/** GET /api/schedule-exceptions 条目（停机日历） */
+export interface ScheduleExceptionItem {
+  id: number
+  start_date: string
+  end_date: string
+  reason: string
+  scope: 'all' | 'selected'
+  pipeline_ids: string[]
+  created_at: string
+}
+
+/** POST/PUT /api/schedule-exceptions 输入 */
+export interface ScheduleExceptionInput {
+  start_date: string
+  end_date: string
+  reason: string
+  scope: 'all' | 'selected'
+  pipeline_ids?: string[]
+}
+
+/** POST /api/ui-pipelines/preview：时间变量渲染预览 */
+export interface UiPreviewResult {
+  script: string
+  params: Record<string, unknown> | null
+}
+
+/** POST /api/ui-pipelines/{id}/backfill：补数回填结果 */
+export interface BackfillResult {
+  created: number
+  dates: string[]
+}
+
+/** POST /api/runs/{run_id}/rerun：重跑/断点续跑结果 */
+export interface RerunResult {
+  run_id: number
+  resume_from: string | null
 }
 
 /** JSONL 日志行（HTTP 与 WS 共用结构） */
@@ -267,8 +353,39 @@ export interface CleanupResult {
   disabled: boolean
 }
 
+/** Basic 认证当前状态（密码永不回显） */
+export interface AuthSettingsInfo {
+  enabled: boolean
+  username: string | null
+  has_password: boolean
+  /** db = 设置页保存；yaml = 配置文件；none = 未启用 */
+  source: 'db' | 'yaml' | 'none'
+}
+
+/** 启动级只读配置（仅展示，改需编辑配置文件并重启） */
+export interface StartupConfig {
+  /** 连接串已脱敏（密码段替换为 ***） */
+  database_url: string
+  storage_dir: string
+}
+
 /** GET/PUT /api/system/settings 响应 */
 export interface SystemSettings {
   retention_days: number
   display_tz?: 'server' | 'utc' | 'browser'
+  /** 时区校验期望偏移（+HH:MM / -HH:MM），空串 = 关闭检测 */
+  expected_utc_offset: string
+  /** CORS 允许来源（保存后需重启生效） */
+  allowed_origins: string[]
+  auth: AuthSettingsInfo
+  startup_config: StartupConfig
+}
+
+/** PUT /api/system/settings 请求体（全部可选，None = 不修改） */
+export interface SystemSettingsUpdate {
+  retention_days?: number
+  display_tz?: 'server' | 'utc' | 'browser'
+  expected_utc_offset?: string
+  allowed_origins?: string[]
+  auth?: { enabled: boolean; username?: string; password?: string }
 }

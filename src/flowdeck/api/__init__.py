@@ -29,8 +29,18 @@ from flowdeck.config import settings
 from flowdeck.database import repository
 from flowdeck.logger.web_socket_handler import broadcaster
 from flowdeck.orchestrator import orchestrator
+from flowdeck.tasks.ui_registry import load_ui_pipelines
 
-from .routers import dashboard, health, notifications, pipelines, runs, system
+from .routers import (
+    dashboard,
+    health,
+    notifications,
+    pipelines,
+    runs,
+    schedule_exceptions,
+    system,
+    ui_pipelines,
+)
 
 API_PREFIX = "/api"
 
@@ -41,6 +51,8 @@ _INDEX_FILE = _STATIC_DIR / "index.html"
 @asynccontextmanager
 async def _lifespan(_: FastAPI):
     repository.init_db()
+    # UI 任务（DB 定义）加载进调度器：改完即生效，重启后自动恢复
+    load_ui_pipelines()
     if not orchestrator.scheduler.running:
         orchestrator.start()
     try:
@@ -52,9 +64,10 @@ async def _lifespan(_: FastAPI):
 
 app = FastAPI(title="FlowDeck API", version=__version__, lifespan=_lifespan)
 
+# CORS 允许来源：DB app_settings 优先（设置页可改，重启后生效），首次建库前回落 yaml/env 默认
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.allowed_origins,
+    allow_origins=repository.get_allowed_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -73,6 +86,12 @@ app.include_router(
 )
 app.include_router(
     notifications.router, prefix=API_PREFIX, dependencies=[Depends(auth_dep)]
+)
+app.include_router(
+    ui_pipelines.router, prefix=API_PREFIX, dependencies=[Depends(auth_dep)]
+)
+app.include_router(
+    schedule_exceptions.router, prefix=API_PREFIX, dependencies=[Depends(auth_dep)]
 )
 app.include_router(
     system.router, prefix=API_PREFIX, dependencies=[Depends(auth_dep)]

@@ -15,6 +15,11 @@ class Task(BaseModel):
     )
     name: Optional[str]
     description: Optional[str] = None
+    # FlowDeck 新增：失败自动重试。retries=额外重试次数（总尝试 = retries+1，
+    # 默认 0 不重试，按需配置），retry_delay=每次重试前的等待秒数
+    # （固定间隔）；仅对普通异常生效，pipeline 超时取消（CancelledError）不重试。
+    retries: int = Field(default=0, ge=0)
+    retry_delay: float = Field(default=0.0, ge=0)
 
     @model_validator(mode="before")
     @classmethod
@@ -31,12 +36,19 @@ def task(
     *,
     id: Optional[str] = None,
     name: Optional[str] = None,
+    retries: int = 0,
+    retry_delay: float = 0.0,
 ):
     """把函数包装为 FlowDeck 任务（兼容 plombery 的 ``@task`` 用法）。
 
     既支持裸用 ``@task``，也支持 ``@task(id=..., name=...)`` 覆盖
     默认从函数生成的 id/name；id/name/description 从函数自动生成
     （id=函数名，description=docstring，name=prettify_name(id).title()）。
+
+    FlowDeck 扩展：``retries``/``retry_delay`` 配置失败自动重试，
+    如 ``@task(retries=3, retry_delay=5)`` 表示失败后最多再试 3 次、
+    每次间隔 5 秒；retries 默认 0（不重试），要重试自行配置；
+    全部尝试仍失败才算任务失败。
     """
 
     def _wrap(func: Union[Callable, functools.partial]) -> Task:
@@ -70,6 +82,8 @@ def task(
             name=name,
             run=wrapper_decorator,
             description=description,
+            retries=retries,
+            retry_delay=retry_delay,
         )
 
         return task_instance
