@@ -79,6 +79,12 @@ api/               FastAPI：/api 路由（routers/）+ WS 日志流 + SPA fallb
 - 决策：试点入口把 `plombery` → `flowdeck` 等 5 个模块名做 `sys.modules` 别名，业务代码零改动。
 - 理由：切换调度框架的最大成本是业务代码迁移；shim 让试点零侵入，验证通过后再决定是否正式改 import。
 
+**ADR-9 万能数据连接：三层执行路径 + 预置模板 + 字符串逃生口**
+
+- 决策：数据源按连接串形态自动路由三条执行路径——pyodbc（ODBC 串与 mssql 系 URL）、PEP 249 直连（mysql / postgresql 的 5 个精确 drivername：pymysql、psycopg 3、psycopg2）、SQLAlchemy 通用方言（其余一切 URL，支持面 = 用户 pip 安装的方言包，Airflow/Superset 同思路）。配置层预置 mssql / mysql / postgres 三个模板（`DatasourceSpec`，未知字段直接报错防拼错），特殊库走字符串逃生口（ODBC 串 / SQLAlchemy URL，启动期仅校验结构，scheme 不做白名单）。包本体不预装任何数据库驱动（pyproject extras 按需），缺失时运行时中文转译提示；datasources 端点对每个源做驱动可用性探测供 UI 标注。
+- 理由：DolphinScheduler 的「万能」= JDBC + SPI 插件 + 每库 Processor；Python 生态的等价物 = SQLAlchemy 方言机制（entry points 即 SPI）+ PEP 249，再包一层插件框架是过度设计。drivername 精确路由绝不静默偷换用户声明的驱动（如 psycopg2 URL 报 psycopg2-binary 提示而非误导到 extras）。
+- 连通性测试：`test_connection` 与任务执行共用同一套连接函数与错误转译链（`_mssql_connect` / `_pep249_connect` / `_get_engine`），建立真实连接并执行 SELECT 1——测得过 = 任务执行时连得上（DolphinScheduler 保存前测试同思路）。SQLAlchemy 路径用 `select(1)` 由方言编译（Oracle 自动加 FROM DUAL），无裸 SQL 方言兼容问题。
+
 ## 3. 目录结构
 
 ```text
@@ -90,19 +96,24 @@ src/flowdeck/
 ├── storage.py         # 运行产物文件存储：logs/run_{id}.jsonl、data/run_{id}/{task_id}.json，含路径穿越防护
 ├── auth/basic.py      # 可选 Basic Auth（settings.auth 为 None 时返回 no-op 依赖）
 ├── pipeline/          # 用户 API 层
-│   ├── task.py        # @task 装饰器：sync 函数经 asyncio.to_thread 执行（contextvars 传播）
+│   ├── task.py        # @task 装饰器：sync 函数经 asyncio.to_thread 执行（contextvars 传播），支持 retries/retry_delay
 │   ├── pipeline.py    # Pipeline 模型（含 timeout_seconds 扩展字段）
 │   ├── trigger.py     # Trigger 模型（schedule 为任意 APScheduler trigger）
 │   ├── context.py     # pipeline/task/run 三个 ContextVar
+│   ├── schedule.py    # UI 任务的调度配置（cron 列表 / interval / date）→ APScheduler trigger
 │   └── _utils.py      # prettify_name / get_job_id（"{pipeline_id}__{trigger_id}"）
+├── tasks/             # UI 任务（界面定义、存 DB、热注册）执行层
+│   ├── timevars.py    # ${data_date}/${today}/${now} 时间变量（未知变量拒绝执行）
+│   ├── sql_executor.py # 三条执行路径 + 驱动探测 + test_connection（ADR-9 / 5.7 节）
+│   └── ui_registry.py # DB 任务定义 → build_ui_pipeline → 热注册/注销进调度器
 ├── orchestrator/
 │   ├── __init__.py    # _Orchestrator：注册、run_pipeline_now、暂停/禁用 override、系统 job、生命周期
 │   └── executor.py    # run()：唯一执行入口，状态机 + 超时 + 通知
 ├── api/
 │   ├── __init__.py    # FastAPI app：路由挂载（统一 auth 依赖）、WS 端点、SPA fallback
-│   └── routers/       # pipelines / runs / dashboard / notifications / health 五个路由文件
+│   └── routers/       # pipelines / runs / dashboard / notifications / health / ui_pipelines / schedule_exceptions / system
 ├── database/
-│   ├── models.py      # ORM：pipeline_runs / task_runs / job_overrides / notification_rules
+│   ├── models.py      # ORM：pipeline_runs / task_runs / job_overrides / notification_rules / ui_pipelines / app_settings / schedule_exceptions
 │   ├── repository.py  # 纯函数仓储（每函数自开自关 Session）
 │   └── base.py        # engine / SessionLocal / Base
 ├── logger/
@@ -220,6 +231,17 @@ fire_time = job.trigger.get_next_fire_time(None, search_from)
 # 错：aware 与 naive 直接比较会抛 TypeError；UTC 时间入库会造成时区漂移
 ```
 
+### 5.7 数据源与 SQL 执行器（tasks/sql_executor.py）
+
+三层执行路径由 `datasource_kind`（连接串形态）自动分派，设计依据见 ADR-9。维护约定：
+
+- **连接建立必须走三个共用函数**：`_mssql_connect` / `_pep249_connect` / `_get_engine`——执行路径（`execute_sql_task`）与连通性测试（`test_connection`）共用同一转译链（pyodbc 未装 / 系统 ODBC 驱动缺失 / 方言未装 / 方言依赖不完整 → 可操作中文提示）。新增连接逻辑不得绕开它们另开路径，否则测试连接与真实执行的行为会分叉。
+- **drivername 精确路由**：`PEP249_DRIVERS` 只认 5 个精确 drivername，其余 mysql+X / postgresql+X 变体 fallthrough 到 SQLAlchemy 通用路径按声明执行——绝不静默偷换驱动；psycopg2 不入 extras（存量生态），提示 psycopg2-binary。
+- **engine 缓存**（仅通用路径）：`_engine_cache` 按连接串全局缓存，`pool_pre_ping` 借出前探活（数据库重启后死连接自动重建），atexit 统一 dispose。datasources 为启动期加载（改配置需重启），缓存不存在失效问题。
+- **连接超时**：mssql（pyodbc `timeout=30`）与 PEP 249 路径（`connect_timeout=30`，URL query 可覆盖）内置；SQLAlchemy 通用路径方言各异无法统一内置，建议 URL query 写 `connect_timeout`，整体兜底是任务 `timeout_seconds`。
+- **连通性测试端点**（`POST /api/ui-pipelines/datasources/{name}/test`）：测试失败返回 200 + `ok:false` + `error`（前端就地展示），区别于数据源未定义的 404；SQLAlchemy 路径用 `select(1)` 由方言编译，无裸 SQL 兼容问题。
+- **驱动探测**（datasources 端点标注「驱动未安装」）：mssql 按 pyodbc 包 + 本机 ODBC 驱动对照（`pyodbc.drivers()`），mysql/pg 按 `find_spec`，通用路径按 `create_engine` 探测（`NoSuchModuleError` 即未装）；install_hint 以 `PEP249_DRIVERS` / `MSSQL_INSTALL_HINT` 为单一事实源，同时下发前端。
+
 ## 6. 前端开发指南
 
 技术栈：Vue 3.5 + TS + Vite 8 + Pinia + Vue Router + ECharts；ESLint 9 flat config（`eslint.config.mjs`）。无 Prettier、无 pnpm、无 Tailwind（已评估否决：单人项目无格式协作需求，全量格式化 = 无意义 diff，设计系统已落地 tokens.css）。
@@ -285,8 +307,8 @@ npm run build    # vue-tsc 类型检查 + 构建，产物输出 ../src/flowdeck/
 
 | 脚本                  | 覆盖面                                                                                                                                                                      | 运行                                                                                                                             |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
-| `verify_backend.py` | 调度核心 + 通知引擎 + 顶层导出（29 项断言）：注册幂等、定时触发、SKIPPED 语义、参数校验、超时、webhook 捕获、reason 区分、missed 巡检冒烟、resume_at 到期自动恢复（3b 段 5 项）                                             | `d:\py\FlowDeck\.venv\Scripts\python.exe scripts\verify_backend.py`                                                            |
-| `verify_api.py`     | API 契约（121 项断言）：TestClient 全端点、WS 实时日志、pause→SKIPPED、pause resume_at 定时恢复、批量暂停/恢复、system storage/cleanup/settings、通知 CRUD 与 yaml 保护、SPA fallback、uvicorn 子进程冒烟。注意：SPA 测试会把临时页面写进真实产物目录 `src/flowdeck/static`，写前逐文件字节级备份、结束后恢复，跑完勿中途杀进程 | `d:\py\FlowDeck\.venv\Scripts\python.exe scripts\verify_api.py`                                                                |
+| `verify_backend.py` | 调度核心 + 通知引擎 + 顶层导出（66 项断言）：注册幂等、定时触发、SKIPPED 语义、参数校验、超时、任务重试、断点续跑、UI 任务注册/补数、webhook 捕获、reason 区分、missed 巡检冒烟、resume_at 到期自动恢复                                             | `d:\py\FlowDeck\.venv\Scripts\python.exe scripts\verify_backend.py`                                                            |
+| `verify_api.py`     | API 契约（232 项断言）：TestClient 全端点、WS 实时日志、pause→SKIPPED、pause resume_at 定时恢复、批量暂停/恢复、system storage/cleanup/settings、通知 CRUD 与 yaml 保护、UI 任务 CRUD/预览/热注册/补数、数据源模板与三层路由、连通性测试端点、停机日历、运行重跑/断点续跑、SPA fallback、uvicorn 子进程冒烟。注意：SPA 测试会把临时页面写进真实产物目录 `src/flowdeck/static`，写前逐文件字节级备份、结束后恢复，跑完勿中途杀进程 | `d:\py\FlowDeck\.venv\Scripts\python.exe scripts\verify_api.py`                                                                |
 | `verify_demo.py`    | demo 全链路（49 项断言）：子进程起真实服务（8655），httpx 验证注册/定时/日志时区/输出/参数/ETL/失败超时/通知/dashboard/stats/暂停恢复                                                                                | `d:\py\FlowDeck\.venv\Scripts\python.exe scripts\verify_demo.py`                                                               |
 | `verify_e2e.py`     | E2E 深度测试：24 场景 129 项断言——三触发器/参数校验/任务链/超时/暂停重启保持/WS/统计精确性/retention/missed 巡检/通知 CRUD 与企微真实送达/边界/并发                                                                       | `d:\py\TotalScheduled\.venv\Scripts\python.exe scripts\verify_e2e.py`（企微送达场景读取 TotalScheduled 的 webhooks.yaml，故用其 venv；详见脚本头部） |
 

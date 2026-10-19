@@ -397,8 +397,36 @@ export function getUiPipelines(signal?: AbortSignal): Promise<{ items: UiPipelin
 }
 
 /** 数据源名称列表（连接串/凭证不出配置文件） */
-export function getUiDatasources(signal?: AbortSignal): Promise<{ datasources: string[] }> {
-  return request<{ datasources: string[] }>('/ui-pipelines/datasources', { signal })
+export interface UiDatasource {
+  name: string
+  /** 数据源类型：mssql（ODBC 路径）/ mysql / postgres（PEP 249 pip 驱动）/
+   * sqlalchemy（通用方言路径，支持面由已安装方言包决定） */
+  kind: 'mssql' | 'mysql' | 'postgres' | 'sqlalchemy'
+  /** 驱动展示名：ODBC 驱动名 / PyMySQL / psycopg / URL 方言名（scheme） */
+  driver: string | null
+  /** 对照本机已装驱动；无法判断时为 null，前端不标注 */
+  driver_installed: boolean | null
+  /** pip 驱动缺失时的安装提示命令（mysql/postgres 专用，mssql 为 null） */
+  install_hint: string | null
+}
+
+export function getUiDatasources(signal?: AbortSignal): Promise<{ datasources: UiDatasource[] }> {
+  return request<{ datasources: UiDatasource[] }>('/ui-pipelines/datasources', { signal })
+}
+
+/** 数据源连通性测试结果（失败时 ok=false + error 详情，HTTP 仍为 200） */
+export interface UiDatasourceTestResult {
+  ok: boolean
+  elapsed_ms: number
+  error?: string
+}
+
+/** 测试数据源连通性：建立真实连接并执行 SELECT 1 */
+export function testUiDatasource(name: string): Promise<UiDatasourceTestResult> {
+  return request<UiDatasourceTestResult>(
+    `/ui-pipelines/datasources/${encodeURIComponent(name)}/test`,
+    { method: 'POST' },
+  )
 }
 
 /** 预览时间变量渲染结果（不连数据库、不执行） */

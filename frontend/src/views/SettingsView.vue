@@ -662,7 +662,6 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
               <span class="storage-stat__key">{{ t('settings.startupStorageDir') }}</span>
               <span class="storage-stat__value">{{ startupConfig?.storage_dir ?? '—' }}</span>
             </div>
-            <p class="data-block__hint">{{ t('settings.startupHint') }}</p>
           </div>
         </template>
       </Card>

@@ -16,7 +16,16 @@ from flowdeck.config import settings
 from flowdeck.database import repository
 from flowdeck.orchestrator import orchestrator
 from flowdeck.pipeline.schedule import build_schedule_triggers
-from flowdeck.tasks.sql_executor import render_task_sql
+from flowdeck.tasks.sql_executor import (
+    MSSQL_INSTALL_HINT,
+    PEP249_DRIVERS,
+    _url_drivername,
+    datasource_driver_info,
+    render_task_sql,
+    resolve_conn_str,
+    sqlalchemy_dialect_installed,
+    test_connection,
+)
 from flowdeck.tasks.ui_registry import (
     apply_ui_pipeline,
     parse_cron_lines,
@@ -139,8 +148,80 @@ def list_ui_pipelines():
 
 @router.get("/datasources")
 def list_datasources():
-    """数据源名称列表（只给名字，连接串/凭证不出配置文件）。"""
-    return {"datasources": sorted(settings.datasources.keys())}
+    """数据源列表 + 驱动可用性（连接串/凭证不出配置文件）。
+
+    按 datasource kind 路由判定：
+    - mssql（ODBC 连接串 / mssql+pyodbc:// URL）：DRIVER= 对照本机
+      pyodbc.drivers()，缺失提示安装系统级 ODBC 驱动；
+    - mysql / postgres（SQLAlchemy URL）：pip 驱动 import 可用性判定，
+      缺失时下发 install_hint（pip extras 命令）供前端展示；
+    - sqlalchemy（其他 URL，通用方言路径）：探测 SQLAlchemy 方言是否已
+      注册（支持面由用户 pip 安装的方言包决定），未装时前端引导安装
+      对应方言包。
+    driver_installed=None = 无法判断，前端不标注（执行失败时执行器
+    还有错误转译兜底）。
+    """
+    import importlib.util
+
+    try:
+        import pyodbc
+
+        odbc_installed = {d.lower() for d in pyodbc.drivers()}
+        pyodbc_available = True
+    except Exception:  # pyodbc 已降级为 extras，未装时 mssql 源按「缺 pyodbc」标注
+        odbc_installed = None
+        pyodbc_available = False
+
+    items = []
+    for name, value in sorted(settings.datasources.items()):
+        kind, driver = datasource_driver_info(value)  # 模板/字符串统一入口
+        driver_installed: Optional[bool] = None
+        install_hint: Optional[str] = None
+        if kind == "mssql":
+            if not pyodbc_available:
+                driver_installed = False
+                install_hint = MSSQL_INSTALL_HINT
+            elif driver and odbc_installed is not None:
+                # pyodbc 在但连接串要求的 ODBC 驱动不在 → False（前端走
+                # driverMissingOdbc 文案引导装系统级驱动），hint 留空
+                driver_installed = driver.lower() in odbc_installed
+        elif kind == "sqlalchemy":
+            driver_installed = sqlalchemy_dialect_installed(value)
+        else:
+            # mysql / postgres 直连路径：按 URL drivername 精确查表（字符串
+            # 形态的 kind 路由已保证在表内；模板固定 pymysql / psycopg 3）
+            if isinstance(value, str):
+                drivername = _url_drivername(value)
+            else:
+                drivername = (
+                    "mysql+pymysql" if value.type == "mysql" else "postgresql+psycopg"
+                )
+            module_name, _display, install_hint = PEP249_DRIVERS[drivername]
+            driver_installed = importlib.util.find_spec(module_name) is not None
+        items.append(
+            {
+                "name": name,
+                "kind": kind,
+                "driver": driver,
+                "driver_installed": driver_installed,
+                "install_hint": install_hint,
+            }
+        )
+    return {"datasources": items}
+
+
+@router.post("/datasources/{name}/test")
+def test_datasource(name: str):
+    """测试数据源连通性：建立真实连接并执行 SELECT 1（地址/凭证/库存在
+    一次验全），错误复用执行路径的中文转译链。
+
+    测试失败返回 200 + ok:false + error 详情（由前端就地展示），区别于
+    数据源未定义的 404。
+    """
+    raw = settings.datasources.get(name)
+    if raw is None:
+        raise HTTPException(status_code=404, detail=f"数据源 `{name}` 未定义")
+    return test_connection(resolve_conn_str(raw))
 
 
 class PreviewInput(BaseModel):

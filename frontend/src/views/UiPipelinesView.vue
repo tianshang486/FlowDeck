@@ -7,7 +7,7 @@
    - 补数/回填 Modal：指定历史日期区间逐日执行（每日覆盖 data_date）
    - 删除确认 Modal；运行/暂停/历史复用流水线详情页
    ============================================================ */
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import {
@@ -16,8 +16,10 @@ import {
   getUiDatasources,
   getUiPipelines,
   previewUiSql,
+  testUiDatasource,
   updateUiPipeline,
 } from '../api/client'
+import type { UiDatasource, UiDatasourceTestResult } from '../api/client'
 import type { UiPipeline, UiTaskType } from '../api/types'
 import { useAppStore } from '../stores/app'
 import { useToast } from '../components/Toast'
@@ -40,7 +42,90 @@ const { t } = useI18n()
 /* ---------------- 列表 ---------------- */
 
 const rows = ref<UiPipeline[]>([])
-const datasources = ref<string[]>([])
+const datasources = ref<UiDatasource[]>([])
+/** 当前表单选中的数据源（用于驱动缺失提示） */
+const selectedDatasource = computed(
+  () => datasources.value.find((d) => d.name === form.datasource) ?? null,
+)
+
+/** 驱动缺失提示文案（toast 与常驻 hint 共用，单一事实源）。
+ * 自定义 ODBC 串的特殊库（DRIVER= 非 SQL Server，如 ClickHouse）不误导到
+ * 微软驱动页，指向该数据库官方渠道；未写 DRIVER= 时提示无法自动判断。 */
+function driverWarnMessage(ds: UiDatasource | null): string | null {
+  if (!ds) return null
+  if (ds.driver_installed === false) {
+    if (ds.kind === 'sqlalchemy') {
+      // 通用方言路径：方言包未装 → 引导 pip 安装对应方言包
+      return t('uitasks.driverMissingDialect', { scheme: ds.driver })
+    }
+    if (ds.kind === 'mssql') {
+      if (ds.driver?.toLowerCase().includes('sql server')) {
+        return t('uitasks.driverMissingOdbc', { driver: ds.driver })
+      }
+      if (!ds.driver) {
+        return t('uitasks.driverMissingPyodbc', { hint: ds.install_hint })
+      }
+      return ds.install_hint
+        ? t('uitasks.driverMissingOdbcCustom', {
+            driver: ds.driver,
+            hint: ds.install_hint,
+          })
+        : t('uitasks.driverMissingOdbcCustomSys', { driver: ds.driver })
+    }
+    return t('uitasks.driverMissingPip', {
+      kind: ds.kind,
+      hint: ds.install_hint,
+    })
+  }
+  // driver_installed=null：自定义 ODBC 串未写 DRIVER=，无法判断 → 不弹
+  // toast（仅常驻 hint 提醒），避免「无法判断」也骚扰弹窗
+  if (ds.driver_installed === null && ds.kind === 'mssql') {
+    return t('uitasks.driverUnknownHint')
+  }
+  return null
+}
+
+const driverWarn = computed(() => driverWarnMessage(selectedDatasource.value))
+
+/** 选择数据源时驱动未安装 → toast 弹窗提醒（表单下方另有常驻 hint） */
+function onDatasourceChange() {
+  resetDsTest()
+  const ds = selectedDatasource.value
+  if (ds?.driver_installed !== false) return
+  const msg = driverWarnMessage(ds)
+  if (msg) toast.warning(msg, 6000)
+}
+
+/* ---------------- 数据源连通性测试 ---------------- */
+
+const testingDs = ref(false)
+const dsTestResult = ref<UiDatasourceTestResult | null>(null)
+/** 测试失败的完整错误详情（方言未装/驱动缺失等已转译的中文提示） */
+const dsTestError = ref<string | null>(null)
+
+function resetDsTest(): void {
+  dsTestResult.value = null
+  dsTestError.value = null
+}
+
+/** 测试当前选中数据源：与任务执行同一路径（连接 + SELECT 1），
+ * 结果就地展示（成功耗时徽标 / 失败红色徽标 + 详情），不弹 toast */
+async function testDatasource(): Promise<void> {
+  if (!form.datasource || testingDs.value) return
+  testingDs.value = true
+  resetDsTest()
+  try {
+    const result = await testUiDatasource(form.datasource)
+    dsTestResult.value = result
+    if (!result.ok) dsTestError.value = result.error ?? t('uitasks.testFailGeneric')
+  } catch (error) {
+    // 404（数据源刚被删除）等请求级错误
+    dsTestError.value = (error as Error).message || t('uitasks.testFailGeneric')
+  } finally {
+    testingDs.value = false
+  }
+}
+
 const loading = ref(true)
 const loadError = ref<string | null>(null)
 
@@ -163,7 +248,7 @@ const form = reactive<TaskFormState>(emptyForm())
 function openCreate(): void {
   editing.value = null
   Object.assign(form, emptyForm())
-  if (datasources.value.length && !form.datasource) form.datasource = datasources.value[0]
+  if (datasources.value.length && !form.datasource) form.datasource = datasources.value[0].name
   formOpen.value = true
 }
 
@@ -540,10 +625,33 @@ async function confirmDelete(): Promise<void> {
 
           <label class="form__field">
             <span class="form__label">{{ t('uitasks.fieldDatasource') }} <span class="form__star">*</span></span>
-            <select v-model="form.datasource" class="fd-input form-input">
+            <select
+              v-model="form.datasource"
+              class="fd-input form-input"
+              @change="onDatasourceChange"
+            >
               <option v-if="!datasources.length" value="">{{ t('uitasks.noDatasources') }}</option>
-              <option v-for="ds in datasources" :key="ds" :value="ds">{{ ds }}</option>
+              <option
+                v-for="ds in datasources"
+                :key="ds.name"
+                :value="ds.name"
+              >{{ ds.name }}{{ ds.driver_installed === false ? t('uitasks.driverMissingTag') : '' }}</option>
             </select>
+            <p v-if="driverWarn" class="form__hint form__hint--warn">{{ driverWarn }}</p>
+            <div class="ds-test">
+              <Btn
+                size="sm"
+                :disabled="!form.datasource"
+                :loading="testingDs"
+                @click="testDatasource"
+              >{{ t('uitasks.testConnBtn') }}</Btn>
+              <span
+                v-if="dsTestResult"
+                class="ds-test__badge"
+                :class="dsTestResult.ok ? 'ds-test__badge--ok' : 'ds-test__badge--fail'"
+              >{{ dsTestResult.ok ? t('uitasks.testOk', { ms: dsTestResult.elapsed_ms }) : t('uitasks.testFail') }}</span>
+            </div>
+            <p v-if="dsTestError" class="form__hint form__hint--warn">{{ dsTestError }}</p>
             <span class="form__hint">{{ t('uitasks.datasourceHint') }}</span>
           </label>
         </div>
@@ -860,6 +968,31 @@ async function confirmDelete(): Promise<void> {
   font-size: 11px;
   color: var(--text-faint);
   line-height: 1.5;
+}
+
+.form__hint--warn {
+  color: var(--warning);
+}
+
+/* 数据源连通性测试：按钮 + 结果徽标 */
+.ds-test {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ds-test__badge {
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.ds-test__badge--ok {
+  color: var(--success);
+}
+
+.ds-test__badge--fail {
+  color: var(--danger);
 }
 
 .form-input,

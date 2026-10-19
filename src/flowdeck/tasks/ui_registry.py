@@ -21,7 +21,7 @@ from flowdeck.pipeline.schedule import build_schedule_triggers
 from flowdeck.pipeline.pipeline import Pipeline
 from flowdeck.pipeline.task import task as task_decorator
 from flowdeck.logger import get_logger
-from flowdeck.tasks.sql_executor import execute_sql_task
+from flowdeck.tasks.sql_executor import execute_sql_task, resolve_conn_str
 
 _logger = logging.getLogger(__name__)
 
@@ -61,11 +61,12 @@ def build_ui_pipeline(row: models.UIPipeline) -> Pipeline:
     if row.task_type not in ("sql", "procedure"):
         raise ValueError(f"任务类型 `{row.task_type}` 无效（应为 sql 或 procedure）")
 
-    conn_str = settings.datasources.get(row.datasource)
-    if not conn_str:
+    raw = settings.datasources.get(row.datasource)
+    if not raw:
         raise ValueError(
             f"数据源 `{row.datasource}` 未在配置文件 datasources 段定义"
         )
+    conn_str = resolve_conn_str(raw)  # 模板 DatasourceSpec → 最终连接串；str 原样
 
     task_type = row.task_type
     sql_text = row.sql_text

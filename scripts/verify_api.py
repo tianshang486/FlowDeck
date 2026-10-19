@@ -648,10 +648,192 @@ def test_ui_pipelines(client):
     from flowdeck.config import settings
 
     settings.datasources["api_ds"] = "mssql://verify/api-ds"
+    settings.datasources["api_ds_odbc"] = (
+        "DRIVER={ODBC Driver 17 for SQL Server};SERVER=127.0.0.1;DATABASE=x"
+    )
+    settings.datasources["api_ds_mysql"] = (
+        "mysql+pymysql://u:p@127.0.0.1:3306/x?charset=utf8mb4"
+    )
+    settings.datasources["api_ds_pg"] = "postgresql+psycopg://u:p@127.0.0.1:5432/x"
+    settings.datasources["api_ds_pg2"] = "postgresql+psycopg2://u:p@127.0.0.1:5432/x"
+    settings.datasources["api_ds_mc"] = "mysql+mysqlconnector://u:p@127.0.0.1:3306/x"
 
     r = client.get("/api/ui-pipelines/datasources")
-    check("GET datasources 200 且只含名称",
-          r.status_code == 200 and r.json() == {"datasources": ["api_ds"]}, r.text[:120])
+    body = r.json()
+    by_name = {d["name"]: d for d in body.get("datasources", [])}
+    check("GET datasources 200 且为对象数组（6 个测试源齐）",
+          r.status_code == 200
+          and {"api_ds", "api_ds_odbc", "api_ds_mysql", "api_ds_pg",
+               "api_ds_pg2", "api_ds_mc"} <= set(by_name),
+          r.text[:200])
+    check("mssql 假 URL → kind=mssql、driver 为 None",
+          by_name["api_ds"]["kind"] == "mssql"
+          and by_name["api_ds"]["driver"] is None
+          and by_name["api_ds"]["driver_installed"] in (None, False),
+          str(by_name["api_ds"]))
+    check("ODBC 串 DRIVER={大括号} 解析出驱动名",
+          by_name["api_ds_odbc"]["kind"] == "mssql"
+          and by_name["api_ds_odbc"]["driver"] == "ODBC Driver 17 for SQL Server",
+          str(by_name["api_ds_odbc"]))
+    check("mssql driver_installed 对照本机驱动为 bool",
+          isinstance(by_name["api_ds_odbc"]["driver_installed"], bool),
+          str(by_name["api_ds_odbc"]))
+    check("mssql install_hint 与 pyodbc 可用性自洽（缺 pyodbc → 给 extras 提示）",
+          (by_name["api_ds_odbc"]["install_hint"] in
+           (None, 'pip install "flowdeck[mssql]"'))
+          and (by_name["api_ds_odbc"]["install_hint"] is None
+               or by_name["api_ds_odbc"]["driver_installed"] is False),
+          str(by_name["api_ds_odbc"]))
+    check("mysql URL → kind=mysql/PyMySQL/install_hint",
+          by_name["api_ds_mysql"]["kind"] == "mysql"
+          and by_name["api_ds_mysql"]["driver"] == "PyMySQL"
+          and "flowdeck[mysql]" in (by_name["api_ds_mysql"]["install_hint"] or ""),
+          str(by_name["api_ds_mysql"]))
+    check("pg URL → kind=postgres/psycopg 3/install_hint",
+          by_name["api_ds_pg"]["kind"] == "postgres"
+          and by_name["api_ds_pg"]["driver"] == "psycopg 3"
+          and "flowdeck[postgres]" in (by_name["api_ds_pg"]["install_hint"] or ""),
+          str(by_name["api_ds_pg"]))
+    check("pg psycopg2 URL → kind=postgres/驱动展示 psycopg2（drivername 精确，不偷换）",
+          by_name["api_ds_pg2"]["kind"] == "postgres"
+          and by_name["api_ds_pg2"]["driver"] == "psycopg2"
+          and isinstance(by_name["api_ds_pg2"]["driver_installed"], bool),
+          str(by_name["api_ds_pg2"]))
+    check("mysql 变体 URL → kind=sqlalchemy（fallthrough 通用方言路径）",
+          by_name["api_ds_mc"]["kind"] == "sqlalchemy"
+          and by_name["api_ds_mc"]["driver"] == "mysql+mysqlconnector"
+          and isinstance(by_name["api_ds_mc"]["driver_installed"], bool),
+          str(by_name["api_ds_mc"]))
+    check("mysql/pg driver_installed 为 bool（pip 驱动 find_spec 判定）",
+          isinstance(by_name["api_ds_mysql"]["driver_installed"], bool)
+          and isinstance(by_name["api_ds_pg"]["driver_installed"], bool),
+          str([by_name["api_ds_mysql"]["driver_installed"],
+               by_name["api_ds_pg"]["driver_installed"]]))
+
+    # ---- 数据源模板（type 填信息）与逃生口校验 ----
+    from pydantic import ValidationError
+
+    from flowdeck.config import DatasourceSpec, Settings
+    from flowdeck.tasks.sql_executor import (
+        build_conn_str,
+        datasource_driver_info,
+        datasource_kind,
+        resolve_conn_str,
+        sqlalchemy_dialect_installed,
+    )
+
+    spec = DatasourceSpec(
+        type="mssql", host="10.0.0.1", database="R", username="u", password="p;a"
+    )
+    check("mssql 模板 → ODBC 串（PWD {} 包裹防特殊字符 + 默认驱动 17）",
+          build_conn_str(spec)
+          == "DRIVER={ODBC Driver 17 for SQL Server};SERVER=10.0.0.1;DATABASE=R;"
+             "UID=u;PWD={p;a};Connection Timeout=30",
+          build_conn_str(spec))
+    check("mysql 模板（无凭证）→ URL 默认端口 + charset",
+          resolve_conn_str(DatasourceSpec(type="mysql", host="h", database="d"))
+          == "mysql+pymysql://h:3306/d?charset=utf8mb4",
+          resolve_conn_str(DatasourceSpec(type="mysql", host="h", database="d")))
+    check("pg 模板 → postgresql+psycopg URL 默认端口 5432",
+          resolve_conn_str(DatasourceSpec(type="postgres", host="h", database="d"))
+          .startswith("postgresql+psycopg://h:5432/d"),
+          resolve_conn_str(DatasourceSpec(type="postgres", host="h", database="d")))
+    try:
+        DatasourceSpec(type="mysql", host="h", database="d", passwd="x")
+        unknown_rejected = False
+    except ValidationError:
+        unknown_rejected = True
+    check("模板未知字段拒绝（防 passwd 拼错静默失效）", unknown_rejected)
+    try:
+        DatasourceSpec(type="oracle", host="h", database="d")
+        bad_type_rejected = False
+    except ValidationError:
+        bad_type_rejected = True
+    check("模板 type 白名单（mssql/mysql/postgres）", bad_type_rejected)
+    # URL scheme 不做白名单：支持面由已安装方言包决定（运行时探测），启动期只校验结构
+    check("逃生口未知 scheme 启动期放行（方言包运行时判定）",
+          Settings(datasources={"新库": "foo://x"}) is not None)
+    check("未知 scheme → kind=sqlalchemy + 方言探测 False（foo 未装）",
+          datasource_kind("foo://x") == "sqlalchemy"
+          and datasource_driver_info("foo://x") == ("sqlalchemy", "foo")
+          and sqlalchemy_dialect_installed("foo://x") is False)
+    check("内置方言探测 True（sqlite 无需第三方包）",
+          sqlalchemy_dialect_installed("sqlite://") is True)
+    try:
+        Settings(datasources={"坏源": "not-a-conn-str"})
+        garbage_rejected = False
+    except ValidationError:
+        garbage_rejected = True
+    check("逃生口乱串（非 URL 非 ODBC）启动期拒绝", garbage_rejected)
+
+    # ---- drivername 精确路由（三条执行路径分派）----
+    check("drivername 路由：5 种直连 + mssql 系 + 其余 fallthrough 通用路径",
+          datasource_kind("mysql://h/d") == "mysql"
+          and datasource_kind("mysql+pymysql://h/d") == "mysql"
+          and datasource_kind("postgresql://h/d") == "postgres"
+          and datasource_kind("postgresql+psycopg://h/d") == "postgres"
+          and datasource_kind("postgresql+psycopg2://h/d") == "postgres"
+          and datasource_kind("postgresql+asyncpg://h/d") == "sqlalchemy"
+          and datasource_kind("mssql+pyodbc://h/d") == "mssql"
+          and datasource_kind("DRIVER={X};SERVER=a") == "mssql"
+          and datasource_kind("sqlite://") == "sqlalchemy",
+          str([datasource_kind(x) for x in
+               ("mysql://h/d", "postgresql+psycopg2://h/d",
+                "postgresql+asyncpg://h/d", "DRIVER={X};SERVER=a")]))
+    check("驱动展示名 drivername 精确（不偷换用户声明的驱动）",
+          datasource_driver_info("mysql://h/d") == ("mysql", "PyMySQL")
+          and datasource_driver_info("postgresql+psycopg2://h/d")
+          == ("postgres", "psycopg2")
+          and datasource_driver_info("postgresql+asyncpg://h/d")[0] == "sqlalchemy")
+
+    # psycopg2 URL 未装驱动 → 精确提示 psycopg2-binary（不误导 flowdeck[postgres]）
+    import importlib.util as _ilu
+
+    from flowdeck.tasks.sql_executor import (
+        _dispose_all_engines,
+        _engine_cache,
+        _execute_pep249,
+        _get_engine,
+    )
+
+    if _ilu.find_spec("psycopg2") is None:
+        try:
+            _execute_pep249(
+                "postgres", "postgresql+psycopg2://u@h/d", "sql", "SELECT 1"
+            )
+            psycopg2_hint_ok = False
+        except RuntimeError as e:
+            psycopg2_hint_ok = "psycopg2-binary" in str(e)
+    else:
+        psycopg2_hint_ok = True  # 本机已装 psycopg2 时跳过该项
+    check("psycopg2 URL 未装驱动 → 提示 psycopg2-binary（精确不误导 extras）",
+          psycopg2_hint_ok)
+
+    # 通用路径 engine 缓存复用（同 URL 同对象）+ dispose 清空
+    _engine_cache.clear()
+    _eng1 = _get_engine("sqlite://")
+    _eng2 = _get_engine("sqlite://")
+    engine_cached = _eng1 is _eng2 and "sqlite://" in _engine_cache
+    _dispose_all_engines()
+    check("通用路径 engine 缓存复用 + pool_pre_ping + dispose 清空",
+          engine_cached and not _engine_cache)
+
+    # ---- 连通性测试端点（与执行路径同一连接函数和转译链）----
+    r = client.post("/api/ui-pipelines/datasources/__no_such__/test")
+    check("test 未定义数据源 → 404", r.status_code == 404, r.text[:120])
+
+    settings.datasources["api_ds_sqlite"] = "sqlite://"  # sqlalchemy 路径必可用
+    settings.datasources["api_ds_foo"] = "foo://x"       # 方言未装 → 转译提示
+    r = client.post("/api/ui-pipelines/datasources/api_ds_sqlite/test")
+    body = r.json()
+    check("test sqlite → ok:true + elapsed_ms 为整数",
+          r.status_code == 200 and body.get("ok") is True
+          and isinstance(body.get("elapsed_ms"), int), r.text[:160])
+    r = client.post("/api/ui-pipelines/datasources/api_ds_foo/test")
+    body = r.json()
+    check("test 未装方言 → 200 + ok:false + 中文转译（测试失败不是 5xx）",
+          r.status_code == 200 and body.get("ok") is False
+          and "方言未安装" in (body.get("error") or ""), r.text[:200])
 
     # 预览渲染（不连库）
     r = client.post("/api/ui-pipelines/preview",

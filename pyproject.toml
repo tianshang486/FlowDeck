@@ -1,6 +1,6 @@
 [project]
 name = "flowdeck"
-version = "0.1.0"
+version = "0.2.0"
 description = "APScheduler 的现代化前台：FastAPI + Vue3，plombery 的完美替代（兼容其 Python API）"
 requires-python = ">=3.10"
 dependencies = [
@@ -15,13 +15,20 @@ dependencies = [
     "pydantic-settings>=2.3",
     "pyyaml>=6.0",
     "httpx>=0.27.0",
-    # UI SQL/存储过程任务（界面定义、存 DB）执行需要 pyodbc；
-    # 运行还需目标数据库的 ODBC Driver（如 ODBC Driver 17 for SQL Server）
-    "pyodbc>=5.0",
 ]
 
 [project.scripts]
 flowdeck = "flowdeck.cli:main"
+
+# 数据库驱动全部按需安装（extras），包本体不预装任何数据库驱动；
+# 执行器运行时按数据源类型 import，缺失时给出对应 pip 命令提示：
+# - mssql：pyodbc（还需系统级 ODBC Driver，如 ODBC Driver 17 for SQL Server）
+# - mysql：pymysql（纯 Python，无系统级依赖）
+# - postgres：psycopg[binary]（wheel 自带 libpq，无系统级依赖）
+[project.optional-dependencies]
+mssql = ["pyodbc>=5.0"]
+mysql = ["pymysql>=1.1"]
+postgres = ["psycopg[binary]>=3.1"]
 
 [build-system]
 requires = ["hatchling"]

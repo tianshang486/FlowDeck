@@ -38,12 +38,12 @@ whl 是自包含的分发包（后端 + 已构建的前端 UI 全部打包在内
 
 ```bash
 # 1. 在开发机打包（FlowDeck 项目根目录，产物在 dist/ 下）
-uv build    # 产出 dist\flowdeck-0.1.0-py3-none-any.whl 与 .tar.gz
+uv build    # 产出 dist\flowdeck-0.2.0-py3-none-any.whl 与 .tar.gz
 
 # 2. 把 whl 拷到目标机器，任意目录执行
 python -m venv .venv
 .venv\Scripts\Activate.ps1
-pip install 路径\flowdeck-0.1.0-py3-none-any.whl -i https://pypi.tuna.tsinghua.edu.cn/simple
+pip install 路径\flowdeck-0.2.0-py3-none-any.whl -i https://pypi.tuna.tsinghua.edu.cn/simple
 ```
 
 安装后即拥有后端 + Web UI + 调度器 + `flowdeck` 命令（见第 3 节）。打包流程细节（版本号、验证步骤）见 DEVELOPMENT.md 第 9 节。
@@ -146,7 +146,7 @@ if __name__ == "__main__":
 
 配置加载优先级：**init 参数 > 环境变量（`FLOWDECK_` 前缀）> yaml 配置文件 > 默认值**。
 
-yaml 文件路径：环境变量 `FLOWDECK_CONFIG` 指定，默认 `./flowdeck.config.yaml`（相对启动目录）；文件不存在时静默使用默认值。模板见 `flowdeck.config.example.yaml`。
+yaml 文件路径：环境变量 `FLOWDECK_CONFIG` 指定，默认 `./flowdeck.config.yaml`（相对启动目录）；文件不存在时静默使用默认值。
 
 | 字段 | 默认值 | 说明 | 环境变量 |
 |---|---|---|---|
@@ -156,9 +156,79 @@ yaml 文件路径：环境变量 `FLOWDECK_CONFIG` 指定，默认 `./flowdeck.c
 | `retention_days` | `90` | 数据保留天数；每日 01:00 自动清理过期 runs 与文件产物；`0` 或负数 = 不清理 | `FLOWDECK_RETENTION_DAYS` |
 | `auth` | 不配置 | Basic Auth（见下）；不配置即不启用 | `FLOWDECK_AUTH`（JSON 对象） |
 | `notifications` | `[]` | yaml 声明的通知规则（UI 中只读，见第 8 节） | `FLOWDECK_NOTIFICATIONS`（JSON 数组） |
-| `datasources` | `{}` | 数据源连接串表（名称 → pyodbc 连接串），任务配置页的 SQL/存储过程任务按名称引用；凭证只在配置文件维护，任务定义只存名称不落库 | 建议写 yaml |
+| `datasources` | `{}` | 数据源连接串表（名称 → ODBC 连接串或 SQLAlchemy URL，见下方模板），任务配置页的 SQL/存储过程任务按名称引用；凭证只在配置文件维护，任务定义只存名称不落库 | 建议写 yaml |
 
 > 复杂字段（列表/对象）建议直接写 yaml，环境变量方式需传 JSON 文本，以 `config.py` 为准。
+
+> **SQL Server 任务前置依赖**：`pyodbc` 是 Python 库，会随 FlowDeck 自动安装；但 **Microsoft ODBC Driver for SQL Server 是系统级驱动，Windows 不自带**，需在服务器上手动安装（[官方下载](https://learn.microsoft.com/zh-cn/sql/connect/odbc/download-odbc-driver-for-sql-server)）。未安装时任务报 `IM002 / Data source name not found`（错误信息已转译为中文指引）；任务配置页的数据源下拉也会实时标注「驱动未安装」。
+
+**数据源配置模板**（`datasources` 段，凭证不落库；界面定义的任务按名称引用）：
+
+```yaml
+datasources:
+  # 模板式（推荐）：type 三选一（mssql / mysql / postgres），填信息即用，
+  # 驱动由 FlowDeck 决定，无需关心驱动安装；未知字段直接报错防拼错
+  报表库:
+    type: mssql
+    host: 192.168.x.x
+    database: Report
+    username: user
+    password: password
+  MySQL库:
+    type: mysql
+    host: 192.168.x.x
+    port: 3306          # 可选，缺省 3306
+    database: dbname
+    username: user
+    password: password
+  PG库:
+    type: postgres
+    host: 192.168.x.x
+    database: dbname
+    username: user
+    password: password
+  # 自定义连接串（逃生口）：数据库特殊或需特殊参数时直接写，
+  # 支持 ODBC 连接串 / SQLAlchemy URL，启动时校验格式，非法直接拒绝启动
+  特殊库: "DRIVER={ODBC Driver 18 for SQL Server};SERVER=192.168.x.x;DATABASE=Report;Trusted_Connection=yes"
+  # 其他有 ODBC 驱动的数据库（ClickHouse / 达梦 / 人大金仓等）同样走字符串逃生口：
+  ClickHouse: "DRIVER={ClickHouse ODBC Driver (Unicode)};SERVER=192.168.x.x;PORT=8123;DATABASE=default;UID=user;PWD=password"
+```
+
+模板字段：`type`（必填）/ `host`（必填）/ `database`（必填）/ `port`（可选，mssql 1433、mysql 3306、postgres 5432）/ `username`、`password`（可选）/ `driver`（可选，mssql 缺省 ODBC Driver 17 for SQL Server）。
+
+驱动安装：**包本体不预装任何数据库驱动**，按数据源类型按需安装（SQL Server 的 pyodbc 为 pip 包，MySQL/PostgreSQL 驱动为纯 pip 包无系统级依赖；SQL Server 另需系统级 ODBC Driver，Windows 不自带，[官方下载](https://learn.microsoft.com/zh-cn/sql/connect/odbc/download-odbc-driver-for-sql-server)）：
+
+```bash
+pip install "flowdeck[mssql]"      # → pyodbc（SQL Server 及一切走 ODBC 逃生口的库）
+pip install "flowdeck[mysql]"      # → PyMySQL
+pip install "flowdeck[postgres]"   # → psycopg[binary] 3.x
+```
+
+**三条执行路径（连接串形态自动分派，零迁移）**：
+
+| 路径 | 连接串形态 | 支持的库 | 边界 |
+|---|---|---|---|
+| PEP 249 直连（pip 驱动，首选） | `mysql://`、`mysql+pymysql://`、`postgresql://`、`postgresql+psycopg://`、`postgresql+psycopg2://` | MySQL、PostgreSQL、Doris（MySQL 协议 9030 端口，直接用 mysql 模板/URL） | 驱动按 URL 声明精确执行，不偷换；URL query（charset/ssl 等）完整透传 |
+| SQLAlchemy 通用方言（特殊库首选） | 其余一切 `scheme://` URL（`clickhouse+connect://`、`hive://`、`oracle://`、`ibm_db+ibm_db://`…） | 支持面 = 你 pip 装的方言包（`clickhouse-connect`、`pyhive`、`ibm-db-sa`、达梦 `db-dm` 等），Airflow/Superset 同思路 | 仅 SQL 脚本任务（存储过程语法各异仍走专用路径）；多语句受方言限制；连接超时建议 URL query 写 `connect_timeout=30`，整体兜底为任务超时 |
+| pyodbc（备选兜底） | 传统 ODBC 串 `DRIVER={...};SERVER=...` 与 `mssql+pyodbc://` URL | SQL Server 生产路径；一切有系统级 ODBC 驱动的库 | 需系统级 ODBC 驱动（非 pip） |
+
+特殊库示例（ClickHouse / Doris / Hive）：
+
+```yaml
+datasources:
+  # ClickHouse：pip install clickhouse-connect 后直接可用（官方 SQLAlchemy 方言）
+  clickhouse: "clickhouse+connect://user:pass@ch-host:8123/default"
+  # Doris：MySQL 协议（FE 9030），零额外依赖，直接走 mysql 模板
+  doris:
+    type: mysql
+    host: doris-fe-host
+    port: 9030
+    database: analytics
+  # Hive：pip install "pyhive[hive]"（Windows 下 sasl 依赖可能需额外处理）
+  hive: "hive://user@hive-host:10000/default"
+```
+
+未安装时任务报中文提示并附对应安装命令；任务配置页数据源下拉实时标注驱动可用性（mssql 按 pyodbc 包与本机 ODBC 驱动对照，mysql/postgres 按 URL 声明的驱动精确判定，通用路径按 SQLAlchemy 方言注册探测），选中未安装的数据源会弹窗提醒；下拉框旁的「测试连接」按钮可在保存前验证真实连通性（与任务执行同一路径）。存储过程任务的多结果集采集在 mssql/mysql/postgres 路径语义一致（每结果集最多保留 20 行）；通用方言路径的 engine 按连接串全局缓存复用连接池（借出前自动探活，数据库重启不残留死连接）。
 
 **运行时配置（Web 设置页在线修改，存 DB，优先级高于 yaml/env）：**
 
@@ -239,6 +309,7 @@ auth:
   - **超时秒数 / 重试次数 / 重试间隔**：与代码任务的 `timeout_seconds` / `retries` / `retry_delay` 同语义，默认不超时、0 次重试
   - **启用开关**：关闭后任务从调度器移除（「已注册」变否），定义保留在库中，随时可再启用
 - **预览**：不连数据库，即时渲染时间变量替换后的最终脚本/参数，保存前确认将要执行的内容
+- **测试连接**：数据源下拉框旁按钮——与任务执行走**完全相同的路径**建立真实连接并执行 `SELECT 1`（地址 / 凭证 / 库存在一次验全）；成功显示耗时，失败就地显示转译后的修复指引（缺 pip 驱动 / 系统级 ODBC 驱动 / SQLAlchemy 方言未装等），保存任务前即可确认数据源可用，不用等到第一次运行才暴露问题
 - **保存即生效**：新建/修改/删除都实时注册或注销进调度器，**无需重启服务**
 - **补数/回填**：对指定历史日期区间**逐日各执行一次**（每日自动把 `${data_date}` 覆盖为该日期、其它变量取默认值）；日期严格串行防同表并发写入；单个日期失败不中断后续日期；每次补数受 90 天区间上限保护；手动动作不受 UI 暂停影响（与「立即运行」一致），可配合暂停功能「提前暂停定时 + 手动补数」修复历史数据
 
@@ -309,7 +380,8 @@ datasources:
 | GET | `/api/runs/{run_id}/data/{task_id}` | 单任务输出数据（JSON） |
 | POST | `/api/runs/{run_id}/rerun` | 重跑；body `{"resume": true}` 断点续跑（仅失败 run）/ 缺省整条重跑，返回新 `run_id` |
 | GET / POST | `/api/ui-pipelines` | UI 任务列表 / 新建（存 DB + 热注册进调度器） |
-| GET | `/api/ui-pipelines/datasources` | 数据源名称列表（不含连接串） |
+| GET | `/api/ui-pipelines/datasources` | 数据源列表（含驱动可用性标注，不含连接串） |
+| POST | `/api/ui-pipelines/datasources/{name}/test` | 测试数据源连通性（真实连接 + SELECT 1）；失败也返回 200 + `{"ok": false, "error": "中文提示"}` |
 | POST | `/api/ui-pipelines/preview` | 预览时间变量渲染结果（不执行） |
 | PUT / DELETE | `/api/ui-pipelines/{id}` | 修改 / 删除 UI 任务（保存即生效） |
 | POST | `/api/ui-pipelines/{id}/backfill` | 补数回填，body `{"start_date": "YYYY-MM-DD", "end_date": ...}`（单次 ≤ 90 天） |
