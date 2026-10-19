@@ -148,6 +148,8 @@ if __name__ == "__main__":
 
 yaml 文件路径：环境变量 `FLOWDECK_CONFIG` 指定，默认 `./flowdeck.config.yaml`（相对启动目录）；文件不存在时静默使用默认值。
 
+> **嵌入已有项目的部署（如 TotalScheduled）可以不建此文件**：宿主应用把数据源注入 `settings.datasources`（如 sql_jobs.yaml 的 databases 段经 `inject_datasources()` 合并）后，数据源即单点维护在宿主配置里；系统设置类字段（保留天数/认证等）走设置页存数据库，yaml 只在需要声明 yaml 通知规则时才建。
+
 | 字段 | 默认值 | 说明 | 环境变量 |
 |---|---|---|---|
 | `database_url` | `sqlite:///./data/flowdeck.db` | SQLAlchemy 连接串（相对启动目录） | `FLOWDECK_DATABASE_URL` |
@@ -326,12 +328,13 @@ auth:
 - 补数区间内若任务本身有按天删除重写的逻辑，脚本写法示例：
   `DELETE FROM dbo.report WHERE data_date = '${data_date}';` + `INSERT ... SELECT ... WHERE data_date = '${data_date}'`
 
-**前置配置**：`flowdeck.config.yaml` 声明数据源（改后需重启）：
+**前置配置**：声明数据源（改后需重启）。独立部署写 `flowdeck.config.yaml`；嵌入部署（如 TotalScheduled）在宿主配置维护（sql_jobs.yaml 的 databases 段，模板与字符串连接串均可）：
 
 ```yaml
 datasources:
   dws: "DRIVER={ODBC Driver 17 for SQL Server};SERVER=10.0.0.5;DATABASE=DWS;UID=report;PWD=***"
   erp: "DRIVER={ODBC Driver 17 for SQL Server};SERVER=10.0.0.6;DATABASE=BOZ_REPORT;Trusted_Connection=yes"
+  main_sqlite: "sqlite:///D:/path/to/flowdeck.db"   # 特殊库逃生口：SQLAlchemy URL 原样
 ```
 
 ### 6.7 通知规则（路由 `/notifications`）

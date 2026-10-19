@@ -85,6 +85,11 @@ api/               FastAPI：/api 路由（routers/）+ WS 日志流 + SPA fallb
 - 理由：DolphinScheduler 的「万能」= JDBC + SPI 插件 + 每库 Processor；Python 生态的等价物 = SQLAlchemy 方言机制（entry points 即 SPI）+ PEP 249，再包一层插件框架是过度设计。drivername 精确路由绝不静默偷换用户声明的驱动（如 psycopg2 URL 报 psycopg2-binary 提示而非误导到 extras）。
 - 连通性测试：`test_connection` 与任务执行共用同一套连接函数与错误转译链（`_mssql_connect` / `_pep249_connect` / `_get_engine`），建立真实连接并执行 SELECT 1——测得过 = 任务执行时连得上（DolphinScheduler 保存前测试同思路）。SQLAlchemy 路径用 `select(1)` 由方言编译（Oracle 自动加 FROM DUAL），无裸 SQL 方言兼容问题。
 
+**ADR-10 数据源单点维护：嵌入部署免建 flowdeck.config.yaml**
+
+- 决策：嵌入已有项目的部署（TotalScheduled）不建 `flowdeck.config.yaml`，数据源统一维护在宿主配置（`config/sql_jobs.yaml` 的 `databases` 段，值支持模板 dict 与字符串连接串两种形态），启动期经 `inject_datasources()` 合并进 `settings.datasources`（重名以宿主为准）；`flowdeck.config.yaml` 作为框架能力保留给独立部署，文件不存在时静默默认值。
+- 理由：同份数据源凭证在两个 yaml 各维护一份必然漂移；宿主既有配置（sql_jobs.yaml）本就是旧调度任务的执行依据，是天然的单点。框架的 yaml settings source 本就「文件不存在即静默」，删文件零成本；系统设置类（保留天数/认证等）走设置页存数据库，与数据源无关。
+
 ## 3. 目录结构
 
 ```text

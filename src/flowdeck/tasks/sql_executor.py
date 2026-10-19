@@ -4,7 +4,8 @@
 - 存储过程：构建 ``EXEC @result = ...`` 脚本，显式 ``SET XACT_ABORT ON``
   保证出错回滚，收集结果集（每个最多保留 20 行防大结果集撑爆内存），
   最后一个结果集为脚本生成的返回值；
-- SQL 脚本：直接执行不收集结果集（SELECT 型脚本可能返回海量行，只取 rowcount）；
+- SQL 脚本：直接执行返回 rowcount（DML 受影响行数，SELECT 恒为 0），
+  返回行的语句（SELECT）附限量结果集 result_sets（每集最多 20 行）；
 - ``${data_date}`` 等时间变量在执行时渲染（见 timevars），补数时可用
   overrides 覆盖为历史日期。
 """
@@ -16,7 +17,8 @@ from typing import Any, Dict, List, Optional
 from flowdeck.tasks.timevars import build_time_vars, render_vars
 
 PROC_OUTPUT_ROW_LIMIT = 20
-"""存储过程输出每个结果集最多保留的行数（定时过程应只返回汇总信息）"""
+"""每个结果集最多保留的行数（防内存爆）：存储过程输出与 SQL 脚本任务的
+SELECT 结果共用此上限，定时任务不应依赖任务输出搬运海量数据"""
 
 _logger = logging.getLogger(__name__)
 
@@ -249,7 +251,8 @@ def sqlalchemy_dialect_installed(conn_str: str) -> bool:
     """探测连接串的 SQLAlchemy 方言是否已安装（不建立真实连接）。
 
     create_engine 在方言未注册时立即抛 NoSuchModuleError（import 阶段），
-    不会触碰网络；其余异常（如 URL 参数问题）视为方言可用，由执行期报错。
+    方言已注册但 DBAPI pip 包未装时抛 ModuleNotFoundError，均不触碰网络；
+    其余异常（如 URL 参数问题）视为方言可用，由执行期报错。
     """
     from sqlalchemy import create_engine
     from sqlalchemy.exc import NoSuchModuleError
@@ -258,9 +261,13 @@ def sqlalchemy_dialect_installed(conn_str: str) -> bool:
         create_engine(conn_str.strip())
         return True
     except NoSuchModuleError:
+        # 方言未注册（scheme 完全未知，如 foo://）
+        return False
+    except ModuleNotFoundError:
+        # 方言已注册但其 DBAPI pip 包未装（如 postgresql+psycopg 缺 psycopg）
         return False
     except Exception:
-        # 方言已解析（非方言问题，如参数校验失败）→ 视为已安装
+        # 方言已解析（非方言/驱动问题，如参数校验失败）→ 视为已安装
         return True
 
 
@@ -312,9 +319,11 @@ def execute_sql_task(
 ) -> Dict[str, Any]:
     """执行一次 SQL / 存储过程任务（同步阻塞，调用方负责放线程池）。
 
-    返回 ``{"script": 渲染后脚本, "rowcount": ..., "result": 返回值,
-    "procedure_output": [...]}``；连接或执行失败时抛异常（由任务框架
-    记录并决定重试/失败）。
+    返回 ``{"script": 渲染后脚本, "rowcount": ...}``；SQL 脚本任务对返回
+    行的语句（SELECT）附 ``"result_sets": [{"columns", "rows"}, ...]``（每集
+    限量 PROC_OUTPUT_ROW_LIMIT 行）；存储过程任务另有 ``"result"`` 返回值
+    与 ``"procedure_output"``。连接或执行失败时抛异常（由任务框架记录并
+    决定重试/失败）。
     """
     script, _ = render_task_sql(task_type, sql_text, params, var_overrides)
     kind = datasource_kind(conn_str)
@@ -400,6 +409,9 @@ def _result_from_sets(
         # 其余为存储过程自身的 SELECT 输出（如 本次写入行数、数据日期）
         if len(result_sets) > 1:
             result["procedure_output"] = result_sets[:-1]
+    elif result_sets:
+        # SQL 脚本任务：返回行的语句（SELECT）限量采集，写操作无结果集
+        result["result_sets"] = result_sets
     return result
 
 
@@ -507,8 +519,18 @@ def _execute_sqlalchemy(
         rowcount = result.rowcount or 0
         if rowcount < 0:
             rowcount = 0
+        out: Dict[str, Any] = {"script": script, "rowcount": rowcount}
+        if result.returns_rows:
+            # 与专用路径语义对齐：返回行的语句限量采集（防内存爆），
+            # 空结果也带 columns（与 _fetch_result_sets 行为一致）
+            columns = list(result.keys())
+            rows = [
+                [_json_safe(v) for v in row]
+                for row in result.fetchmany(PROC_OUTPUT_ROW_LIMIT)
+            ]
+            out["result_sets"] = [{"columns": columns, "rows": rows}]
         conn.commit()
-    return {"script": script, "rowcount": rowcount}
+    return out
 
 
 def _close_quietly(conn) -> None:
@@ -564,13 +586,10 @@ def _execute_mssql(
         try:
             cursor.execute(script)
 
-            # 仅存储过程任务收集结果集（过程自身的 SELECT 输出 + 脚本末尾的 SELECT @result）
-            # SQL 脚本任务不收集：SELECT 型 SQL 可能返回海量行，只取 rowcount，不把数据拉进内存
-            result_sets = (
-                _fetch_result_sets(cursor, PROC_OUTPUT_ROW_LIMIT)
-                if task_type == "procedure"
-                else []
-            )
+            # 结果集限量采集（PROC_OUTPUT_ROW_LIMIT 防内存爆）：存储过程任务
+            # 收集过程输出与返回值；SQL 脚本任务对返回行的语句（SELECT）保留
+            # 前 N 行，写操作无结果集自然为空
+            result_sets = _fetch_result_sets(cursor, PROC_OUTPUT_ROW_LIMIT)
 
             conn.commit()
             rowcount = cursor.rowcount
@@ -632,8 +651,8 @@ def _execute_pep249(
 ) -> Dict[str, Any]:
     """MySQL / PostgreSQL 直连路径：纯 Python pip 驱动（PEP 249）。
 
-    结果集语义与 SQL Server 路径一致：仅存储过程任务收集
-    （MySQL CALL / PG CALL 的多结果集经 nextset 遍历）。
+    结果集语义与 SQL Server 路径一致：限量采集（存储过程任务收集过程
+    输出与返回值，SQL 脚本任务保留 SELECT 前 N 行；多结果集经 nextset 遍历）。
     """
     conn = None
     try:
@@ -642,11 +661,7 @@ def _execute_pep249(
         try:
             cursor.execute(script)
 
-            result_sets = (
-                _fetch_result_sets(cursor, PROC_OUTPUT_ROW_LIMIT)
-                if task_type == "procedure"
-                else []
-            )
+            result_sets = _fetch_result_sets(cursor, PROC_OUTPUT_ROW_LIMIT)
 
             conn.commit()
             rowcount = cursor.rowcount

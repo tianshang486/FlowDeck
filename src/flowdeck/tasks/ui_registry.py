@@ -92,6 +92,16 @@ def build_ui_pipeline(row: models.UIPipeline) -> Pipeline:
                     "procedure output: %s",
                     dict(zip(rs["columns"], rs["rows"][0])) if rs["rows"] else rs["columns"],
                 )
+        if task_type != "procedure" and result.get("result_sets"):
+            # SQL 脚本返回行的语句（如 SELECT）：日志打行数与首行预览，
+            # 完整结果在任务输出数据里（限量 PROC_OUTPUT_ROW_LIMIT 行/集）
+            for i, rs in enumerate(result["result_sets"], 1):
+                logger.info(
+                    "query result %d: %d rows | first row: %s",
+                    i,
+                    len(rs["rows"]),
+                    dict(zip(rs["columns"], rs["rows"][0])) if rs["rows"] else "-",
+                )
         return result
 
     _run.__name__ = row.id
