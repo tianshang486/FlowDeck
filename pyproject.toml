@@ -40,6 +40,13 @@ packages = ["src/flowdeck"]
 [tool.hatch.build.targets.sdist]
 include = ["src/flowdeck"]
 
+# src/flowdeck/static 被 .gitignore 排除（构建产物不入 git，减少提交量），
+# 但 hatchling 默认尊重 VCS ignore —— 不显式声明 artifacts 的话，
+# whl / sdist 里一个 static 文件都不会有，安装后 GET / 直接 404。
+# artifacts 的语义正是「默认被排除、但必须进包的生成物」。
+[tool.hatch.build]
+artifacts = ["src/flowdeck/static/**"]
+
 [[tool.uv.index]]
 url = "https://pypi.tuna.tsinghua.edu.cn/simple"
 default = true

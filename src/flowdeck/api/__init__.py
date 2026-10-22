@@ -40,6 +40,7 @@ from .routers import (
     schedule_exceptions,
     system,
     ui_pipelines,
+    ui_task_tools,
 )
 
 API_PREFIX = "/api"
@@ -89,6 +90,9 @@ app.include_router(
 )
 app.include_router(
     ui_pipelines.router, prefix=API_PREFIX, dependencies=[Depends(auth_dep)]
+)
+app.include_router(
+    ui_task_tools.router, prefix=API_PREFIX, dependencies=[Depends(auth_dep)]
 )
 app.include_router(
     schedule_exceptions.router, prefix=API_PREFIX, dependencies=[Depends(auth_dep)]

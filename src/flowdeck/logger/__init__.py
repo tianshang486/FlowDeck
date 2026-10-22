@@ -1,7 +1,6 @@
 """运行日志：get_logger 从 contextvars 取 pipeline/task/run，写 JSONL 文件并广播。"""
 
 import logging
-from typing import Optional
 
 from flowdeck.logger.formatter import JsonFormatter
 from flowdeck.logger.web_socket_handler import broadcast_handler

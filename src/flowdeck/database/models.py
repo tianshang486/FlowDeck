@@ -113,10 +113,11 @@ class NotificationRule(Base):
 
 
 class UIPipeline(Base):
-    """界面定义的 SQL / 存储过程任务（存 DB，改完即生效，无需重启）。
+    """界面定义的四类任务：sql / procedure / http / python（存 DB，改完即生效）。
 
-    凭证不入库：datasource 只存数据源名称，连接串在配置文件
-    ``flowdeck.config.yaml`` 的 ``datasources`` 段由用户自己维护。
+    凭证不入库：sql/procedure 的 datasource 只存数据源名称、http 的 credential
+    只存凭证名称，真实连接串/密钥在配置文件 ``flowdeck.config.yaml`` 的
+    ``datasources`` / ``api_credentials`` 段由用户自己维护。
     """
 
     __tablename__ = "ui_pipelines"
@@ -125,13 +126,19 @@ class UIPipeline(Base):
     name: Mapped[str] = mapped_column(String)
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     task_type: Mapped[str] = mapped_column(String, default="sql")
-    """任务类型：sql（直接执行 SQL 脚本）/ procedure（定时调用存储过程）"""
+    """任务类型：sql / procedure / http / python"""
     sql_text: Mapped[str] = mapped_column(Text)
-    """sql 类型 = T-SQL 脚本（支持 ${data_date} 等时间变量）；procedure 类型 = 存储过程名"""
+    """任务主体文本：sql=脚本、procedure=存储过程名、python=脚本源码、http=不用（空串）"""
     params_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    """存储过程参数（JSON 对象字符串，如 {"数据日期": "${data_date}"}；值支持时间变量）"""
+    """存储过程入参（JSON 对象字符串，值支持时间变量；其他类型不使用）"""
     datasource: Mapped[str] = mapped_column(String)
-    """数据源名称（对应配置文件 datasources 段的键）"""
+    """数据源名称（sql/procedure 使用；http/python 存空串占位）"""
+    credential: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    """API 凭证名称（http 任务；对应配置文件 api_credentials 段的键）"""
+    request_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    """HTTP 请求规格（JSON 字符串：method/url/headers/query/body/auth 等）"""
+    param_defs_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    """声明式动态参数定义（JSON 数组字符串：运行/补数时可传入的自定义变量）"""
     cron: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     """5 段式 cron 表达式，多个用换行分隔；空 = 无定时触发（纯手动）"""
     schedule_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)

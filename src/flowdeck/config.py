@@ -8,7 +8,7 @@ yaml 文件路径：环境变量 ``FLOWDECK_CONFIG`` 指定，否则尝试
 
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Tuple, Type, Union
+from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple, Type, Union
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -82,6 +82,63 @@ class DatasourceSpec(BaseModel):
 # ODBC 连接串（k=v; 结构）单独校验格式
 
 
+class BasicCredential(BaseModel):
+    """HTTP Basic 认证（用户名 + 密码）。"""
+
+    type: Literal["basic"]
+    username: str = Field(min_length=1)
+    password: str
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class BearerCredential(BaseModel):
+    """静态 Bearer Token（Authorization: Bearer <token>）。"""
+
+    type: Literal["bearer"]
+    token: str = Field(min_length=1)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ApiKeyCredential(BaseModel):
+    """API Key：放在请求头或查询参数里（键名可自定义）。"""
+
+    type: Literal["api_key"]
+    key: str = Field(min_length=1)
+    """键名（如 X-API-Key / api_key）"""
+    value: str = Field(min_length=1)
+    in_: Literal["header", "query"] = Field(default="header", alias="in")
+    """放置位置：header（默认）或 query"""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+
+class OAuth2ClientCredentials(BaseModel):
+    """OAuth2 客户端凭证模式：执行时向 token_url 换 token（带缓存）。"""
+
+    type: Literal["oauth2_client_credentials"]
+    token_url: str = Field(min_length=1)
+    client_id: str = Field(min_length=1)
+    client_secret: str = Field(min_length=1)
+    scope: Optional[str] = None
+
+    model_config = ConfigDict(extra="forbid")
+
+
+ApiCredentialSpec = Annotated[
+    Union[
+        BasicCredential,
+        BearerCredential,
+        ApiKeyCredential,
+        OAuth2ClientCredentials,
+    ],
+    Field(discriminator="type"),
+]
+"""HTTP 任务凭证（按 type 判别联合）：变体各自 extra="forbid"，
+未知字段/拼错的键名直接报错，不静默失效（同 DatasourceSpec 约定）。"""
+
+
 def validate_custom_conn_str(name: str, value: str) -> str:
     """校验字符串形态的数据源值（自定义连接串逃生口），不合法抛 ValueError。
 
@@ -133,6 +190,15 @@ class Settings(BaseSettings):
       加载时校验格式）。
 
     凭证只在配置文件（datasources 段）维护，DB 中的任务只存名称，不入库。
+    """
+    api_credentials: Dict[str, ApiCredentialSpec] = {}
+    """HTTP 任务凭证表（名称 → 凭证定义），UI 的 http 任务按名称引用。
+
+    支持 basic / bearer / api_key / oauth2_client_credentials 四种类型，
+    yaml 里按 ``type`` 判别（键名前加 ``in`` 表示放在 header 还是 query）。
+
+    与 datasources 同一条铁律：真实密钥只在配置文件维护，DB 中的任务
+    只存凭证名称，密钥绝不入库、不出现在任何接口响应里。
     """
 
     @field_validator("datasources")

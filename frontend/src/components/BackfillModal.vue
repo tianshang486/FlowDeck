@@ -8,12 +8,20 @@ import { useToast } from './Toast'
 import Modal from './Modal.vue'
 import Btn from './Btn.vue'
 import DatePickerField from './DatePickerField.vue'
+import type { UiTaskType } from '../api/types'
 
 const props = defineProps<{
   open: boolean
   pipelineId: string
   pipelineName: string
+  /** 任务类型：HTTP / Python 补数会重复产生真实副作用，打开时额外警示 */
+  taskType?: UiTaskType
 }>()
+
+/** HTTP / Python 补数是逐日真实执行（外部请求 / 脚本落库），需额外醒目警示 */
+const sideEffect = computed<boolean>(
+  () => props.taskType === 'http' || props.taskType === 'python',
+)
 
 const emit = defineEmits<{ close: []; success: [created: number] }>()
 
@@ -82,6 +90,9 @@ async function submit(): Promise<void> {
         {{ t('uitasks.backfillDays', { n: days }) }}
       </p>
       <p class="backfill__warn">{{ t('uitasks.backfillWarn') }}</p>
+      <p v-if="sideEffect" class="backfill__warn backfill__warn--severe">
+        {{ t('uitasks.backfillWarnSideEffect') }}
+      </p>
       <p class="backfill__hint">{{ t('uitasks.backfillHint') }}</p>
     </div>
     <template #footer>
@@ -133,6 +144,12 @@ async function submit(): Promise<void> {
   color: var(--danger);
   font-size: 12px;
   line-height: 1.55;
+}
+
+/* HTTP / Python 补数的额外警示：更粗的边框强调「会产生真实副作用」 */
+.backfill__warn--severe {
+  border-width: 2px;
+  font-weight: 500;
 }
 
 .backfill__hint {

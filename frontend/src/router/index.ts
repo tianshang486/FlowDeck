@@ -40,6 +40,18 @@ const routes: RouteRecordRaw[] = [
     meta: { titleKey: 'routes.uiTasks' },
   },
   {
+    path: '/ui-tasks/new',
+    name: 'ui-task-new',
+    component: () => import('../views/UiTaskEditorView.vue'),
+    meta: { titleKey: 'routes.uiTaskNew', sectionKey: 'routes.uiTasks' },
+  },
+  {
+    path: '/ui-tasks/edit/:id',
+    name: 'ui-task-edit',
+    component: () => import('../views/UiTaskEditorView.vue'),
+    meta: { titleKey: 'routes.uiTaskEdit', sectionKey: 'routes.uiTasks' },
+  },
+  {
     path: '/schedule-exceptions',
     name: 'schedule-exceptions',
     component: () => import('../views/ScheduleExceptionsView.vue'),

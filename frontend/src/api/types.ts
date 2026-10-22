@@ -160,9 +160,9 @@ export interface RunsPage {
   total: number
 }
 
-/* ---------------- UI Pipelines（界面定义的 SQL/存储过程任务） ---------------- */
+/* ---------------- UI Pipelines（界面定义的 SQL/存储过程/HTTP/Python 任务） ---------------- */
 
-export type UiTaskType = 'sql' | 'procedure'
+export type UiTaskType = 'sql' | 'procedure' | 'http' | 'python'
 
 /** GET /api/ui-pipelines 条目（含 registered 运行态标记） */
 export interface UiPipeline {
@@ -170,9 +170,16 @@ export interface UiPipeline {
   name: string
   description: string | null
   task_type: UiTaskType
+  /** 任务主体文本：sql=T-SQL、procedure=过程名、python=脚本源码、http=空串 */
   sql_text: string
   params: Record<string, unknown> | null
   datasource: string
+  /** HTTP 任务的凭证名（NULL = 无认证；只存名字，密钥不落库） */
+  credential: string | null
+  /** HTTP 请求规格（仅 http 类型；见 HttpRequestSpec） */
+  request: HttpRequestSpec | null
+  /** 声明式动态参数定义（四类任务共用） */
+  param_defs: ParamDef[] | null
   cron: string | null
   schedule: Record<string, unknown> | null
   timeout_seconds: number | null
@@ -192,12 +199,192 @@ export interface UiPipelineInput {
   sql_text: string
   params?: Record<string, unknown> | null
   datasource: string
+  credential?: string | null
+  request?: HttpRequestSpec | null
+  param_defs?: ParamDef[] | null
   cron?: string | null
   schedule?: Record<string, unknown> | null
   timeout_seconds?: number | null
   retries?: number
   retry_delay?: number
   enabled?: boolean
+}
+
+/* ---------------- HTTP 请求规格（request_json 的镜像） ---------------- */
+
+/** 键值对条目（query / headers / form / multipart 共用） */
+export interface HttpKVItem {
+  key: string
+  value: string
+  enabled: boolean
+  /** 标记为密钥：预览/输出里的值一律脱敏 */
+  secret: boolean
+}
+
+export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD' | 'OPTIONS'
+export type HttpBodyMode = 'none' | 'json' | 'form' | 'multipart' | 'text'
+export type HttpAuthType = 'none' | 'credential'
+export type JsonCheckOp = 'exists' | 'equals' | 'not_equals' | 'contains' | 'regex' | 'gt' | 'lt'
+
+export interface HttpAuthSpec {
+  type: HttpAuthType
+}
+
+export interface HttpBodySpec {
+  mode: HttpBodyMode
+  /** json 模式的 JSON 文本（支持 ${变量}）；契约键名为 json */
+  json: string
+  form: HttpKVItem[]
+  multipart: HttpKVItem[]
+  text: string
+  content_type: string | null
+}
+
+export interface HttpOptionsSpec {
+  timeout_seconds: number
+  verify_tls: boolean
+  follow_redirects: boolean
+  max_redirects: number
+}
+
+export interface JsonCheck {
+  path: string
+  op: JsonCheckOp
+  value: string | null
+  enabled: boolean
+}
+
+export interface HttpVerifySpec {
+  /** 允许的状态码范围，如 "200-299" 或 "200,204" */
+  status_codes: string
+  json_checks: JsonCheck[]
+}
+
+export interface HttpResponseSpec {
+  truncate_kb: number
+  capture_headers: string[]
+  store_body: 'json' | 'text' | 'none'
+}
+
+export interface HttpRequestSpec {
+  version: number
+  method: HttpMethod
+  url: string
+  query: HttpKVItem[]
+  headers: HttpKVItem[]
+  auth: HttpAuthSpec
+  body: HttpBodySpec
+  options: HttpOptionsSpec
+  verify: HttpVerifySpec
+  response: HttpResponseSpec
+}
+
+/** GET /api/ui-pipelines/credentials 条目（摘要绝不含密文） */
+export interface ApiCredential {
+  name: string
+  type: 'basic' | 'bearer' | 'api_key' | 'oauth2_client_credentials'
+  summary: string
+  token_url?: string
+}
+
+/* ---------------- 动态参数定义（四类任务共用） ---------------- */
+
+export interface ParamDef {
+  name: string
+  default: string | null
+  required: boolean
+  description: string
+}
+
+/* ---------------- 编辑期辅助端点结果 ---------------- */
+
+/** POST /api/ui-pipelines/render 响应（http / python 二选一） */
+export interface UiRenderResult {
+  task_type: string
+  /** http：脱敏后的请求预览 */
+  request?: RenderedRequest
+  /** python：渲染后脚本 */
+  script?: string
+  syntax_ok?: boolean
+  error?: string | null
+}
+
+/** 按用声明：从任务主体提取出的单个参数建议 */
+export interface ExtractedParam {
+  name: string
+  required: boolean
+  default: string
+  /** python 来源有行号；${var} 来源为 null */
+  line: number | null
+}
+
+/** POST /api/ui-pipelines/params/extract 响应（提取建议，非事实源） */
+export interface UiParamExtractResult {
+  task_type: UiTaskType
+  syntax_ok: boolean
+  syntax_error: string | null
+  /** python：脚本对 params 重新赋值 → 提取结果可能不完整 */
+  reassigned: boolean
+  params: ExtractedParam[]
+  /** 无法静态识别的写法（动态键 / 非字面量默认值） */
+  unresolved: string[]
+}
+
+/** 渲染后的请求（后端 RenderedRequest 镜像） */
+export interface RenderedRequest {
+  method: string
+  url: string
+  headers: Record<string, string>
+  query: Record<string, string>
+  body_mode: string
+  body_text: string | null
+  json_body: unknown
+  form: [string, string][]
+  multipart: [string, string][]
+  content_type: string | null
+  timeout_seconds: number
+  verify_tls: boolean
+  follow_redirects: boolean
+  max_redirects: number
+  auth_mode: string
+}
+
+/** HTTP 任务输出（落 storage 的结构） */
+export interface HttpTaskOutput {
+  request: {
+    method: string
+    url: string
+    headers: Record<string, string>
+    query: Record<string, string>
+    body_preview: string | null
+    auth: string | null
+  }
+  status_code: number
+  elapsed_ms: number
+  response_headers: Record<string, string>
+  body: unknown
+  body_bytes: number
+  body_truncated: boolean
+}
+
+/** POST /api/ui-pipelines/http/test 响应（失败也 200 + ok:false） */
+export interface UiHttpTestResult {
+  ok: boolean
+  elapsed_ms: number
+  error: string | null
+  preview: RenderedRequest | null
+  status_code: number | null
+  output: (HttpTaskOutput & { verify?: Record<string, unknown> }) | null
+}
+
+/** POST /api/ui-pipelines/python/test 响应（失败也 200 + ok:false） */
+export interface UiPythonTestResult {
+  ok: boolean
+  elapsed_ms: number
+  error: string | null
+  result: unknown
+  logs: string[]
+  rendered_script: string | null
 }
 
 /** 通用调度配置（schedule 字段）：cron / interval / date 三型 */

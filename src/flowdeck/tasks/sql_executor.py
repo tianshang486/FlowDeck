@@ -12,7 +12,7 @@
 
 import logging
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from flowdeck.tasks.timevars import build_time_vars, render_vars
 
@@ -65,26 +65,32 @@ def render_task_sql(
     params: Optional[Dict[str, Any]] = None,
     var_overrides: Optional[Dict[str, str]] = None,
     now: Optional[Any] = None,
+    var_defaults: Optional[Dict[str, str]] = None,
+    var_names: Optional[Sequence[str]] = None,
 ):
     """渲染时间变量，返回 ``(最终SQL脚本, 存储过程参数)``。
 
     - sql 类型：渲染 SQL 脚本文本；
     - procedure 类型：存储过程名不渲染，字符串型参数值渲染（如
       ``{"数据日期": "${data_date}"}``）。
-    var_overrides 用于补数/手动运行覆盖变量（如 data_date=2026-10-01）。
+    var_overrides 用于补数/手动运行覆盖变量（如 data_date=2026-10-01）；
+    var_defaults / var_names 传入任务声明的动态参数（默认值表 / 全部参数名），
+    缺省 None 时行为与历史版本完全一致。
     """
-    values = build_time_vars(var_overrides, now=now)
+    values = build_time_vars(
+        var_overrides, now=now, declared=var_defaults, declared_names=var_names
+    )
 
     if task_type == "procedure":
         rendered_params = {
             name: (
-                render_vars(value, values) if isinstance(value, str) else value
+                render_vars(value, values, var_names) if isinstance(value, str) else value
             )
             for name, value in (params or {}).items()
         }
         return build_procedure_script(sql_text, rendered_params), rendered_params
 
-    return render_vars(sql_text, values), None
+    return render_vars(sql_text, values, var_names), None
 
 
 def extract_odbc_driver(conn_str: str) -> Optional[str]:
@@ -316,6 +322,8 @@ def execute_sql_task(
     sql_text: str,
     params: Optional[Dict[str, Any]] = None,
     var_overrides: Optional[Dict[str, str]] = None,
+    var_defaults: Optional[Dict[str, str]] = None,
+    var_names: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """执行一次 SQL / 存储过程任务（同步阻塞，调用方负责放线程池）。
 
@@ -323,9 +331,11 @@ def execute_sql_task(
     行的语句（SELECT）附 ``"result_sets": [{"columns", "rows"}, ...]``（每集
     限量 PROC_OUTPUT_ROW_LIMIT 行）；存储过程任务另有 ``"result"`` 返回值
     与 ``"procedure_output"``。连接或执行失败时抛异常（由任务框架记录并
-    决定重试/失败）。
+    决定重试/失败）。var_defaults / var_names 传声明式动态参数（见 paramdefs）。
     """
-    script, _ = render_task_sql(task_type, sql_text, params, var_overrides)
+    script, _ = render_task_sql(
+        task_type, sql_text, params, var_overrides, var_defaults=var_defaults, var_names=var_names
+    )
     kind = datasource_kind(conn_str)
     if kind == "mssql":
         return _execute_mssql(conn_str, task_type, script)

@@ -2,9 +2,11 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
+import { NConfigProvider } from 'naive-ui'
 import { getHealth, getSystemSettings } from './api/client'
 import type { HealthInfo } from './api/types'
 import { setDisplayTimezone, setServerUtcOffset } from './composables/format'
+import { useNaiveTheme } from './composables/naiveTheme'
 import { useAppStore } from './stores/app'
 import { useThemeStore } from './stores/theme'
 import { ToastHost } from './components/Toast'
@@ -13,6 +15,8 @@ const route = useRoute()
 const { t } = useI18n()
 const themeStore = useThemeStore()
 const appStore = useAppStore()
+/* naive-ui 全局主题（N 系组件全站共用，abstract 不渲染包裹 DOM） */
+const naive = useNaiveTheme()
 
 /* ---------------- 导航 ---------------- */
 
@@ -122,6 +126,13 @@ onMounted(async () => {
 </script>
 
 <template>
+  <NConfigProvider
+    abstract
+    :theme="naive.theme.value"
+    :theme-overrides="naive.themeOverrides.value"
+    :locale="naive.locale.value"
+    :date-locale="naive.dateLocale.value"
+  >
   <div class="app-shell">
     <!-- ======== 侧边栏 ======== -->
     <aside class="sidebar">
@@ -300,6 +311,7 @@ onMounted(async () => {
     <!-- 全局 Toast -->
     <ToastHost />
   </div>
+  </NConfigProvider>
 </template>
 
 <style scoped>

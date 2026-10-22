@@ -1,8 +1,8 @@
 <script setup lang="ts">
 /* ============================================================
-   UiPipelinesView：界面定义的 SQL/存储过程任务（路由 /ui-tasks）
+   UiPipelinesView：界面定义的数据库 / HTTP / Python 任务（路由 /ui-tasks）
    - 任务表格：类型徽标 / 数据源 / cron / 超时与重试 / 启用开关 / 注册状态
-   - 新建/编辑 Modal：SQL 脚本或存储过程直接在界面写，保存即生效（免重启）
+   - 新建/编辑 Modal：数据库任务（SQL 脚本 / 存储过程两种执行方式）直接在界面写，保存即生效（免重启）
    - 时间变量预览：${data_date}（T-1）等占位符渲染结果弹窗
    - 补数/回填 Modal：指定历史日期区间逐日执行（每日覆盖 data_date）
    - 删除确认 Modal；运行/暂停/历史复用流水线详情页
@@ -10,6 +10,7 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
+import { NSelect } from 'naive-ui'
 import {
   createUiPipeline,
   deleteUiPipeline,
@@ -20,7 +21,7 @@ import {
   updateUiPipeline,
 } from '../api/client'
 import type { UiDatasource, UiDatasourceTestResult } from '../api/client'
-import type { UiPipeline, UiTaskType } from '../api/types'
+import type { HttpRequestSpec, ParamDef, UiPipeline, UiPipelineInput, UiTaskType } from '../api/types'
 import { useAppStore } from '../stores/app'
 import { useToast } from '../components/Toast'
 import { formatDateTime } from '../composables/format'
@@ -32,7 +33,9 @@ import Btn from '../components/Btn.vue'
 import Spinner from '../components/Spinner.vue'
 import ToggleSwitch from '../components/notifications/ToggleSwitch.vue'
 import BackfillModal from '../components/BackfillModal.vue'
-import DatePickerField from '../components/DatePickerField.vue'
+import TagRadioGroup from '../components/TagRadioGroup.vue'
+import SchedulingFields from '../components/SchedulingFields.vue'
+import TaskTypeMenu from '../components/uitasks/TaskTypeMenu.vue'
 
 const router = useRouter()
 const appStore = useAppStore()
@@ -168,7 +171,7 @@ async function onToggle(row: UiPipeline, enabled: boolean): Promise<void> {
   }
 }
 
-function toInput(row: UiPipeline, enabled: boolean) {
+function toInput(row: UiPipeline, enabled: boolean): UiPipelineInput {
   return {
     name: row.name,
     description: row.description,
@@ -176,6 +179,9 @@ function toInput(row: UiPipeline, enabled: boolean) {
     sql_text: row.sql_text,
     params: row.params,
     datasource: row.datasource,
+    credential: row.credential,
+    request: row.request as HttpRequestSpec | null,
+    param_defs: row.param_defs as ParamDef[] | null,
     cron: row.cron,
     schedule: row.schedule,
     timeout_seconds: row.timeout_seconds,
@@ -183,6 +189,39 @@ function toInput(row: UiPipeline, enabled: boolean) {
     retry_delay: row.retry_delay,
     enabled,
   }
+}
+
+/** HTTP / Python 走全屏编辑页；SQL / 存储过程走旧弹窗 */
+const EDITOR_TYPES: UiTaskType[] = ['http', 'python']
+
+/** 列表「数据源」列：sql/procedure 显示数据源，http 显示凭证名，python 显示 — */
+function targetText(row: UiPipeline): string {
+  if (row.task_type === 'http') return row.credential ?? ''
+  if (row.task_type === 'python') return ''
+  return row.datasource
+}
+
+const TYPE_LABELS: Record<UiTaskType, string> = {
+  sql: 'uitasks.typeSql',
+  procedure: 'uitasks.typeProcedure',
+  http: 'uitasks.typeHttp',
+  python: 'uitasks.typePython',
+}
+
+const TYPE_TAGS: Record<UiTaskType, string> = {
+  sql: 'fd-tag--neutral',
+  procedure: 'fd-tag--neutral',
+  http: 'fd-tag--warning',
+  python: 'fd-tag--success',
+}
+
+/** 页头「新建任务」菜单：数据库任务进弹窗（弹窗内切换脚本/过程），HTTP/Python 进编辑页 */
+function onMenuSelect(type: UiTaskType): void {
+  if (EDITOR_TYPES.includes(type)) {
+    void router.push(`/ui-tasks/new?type=${type}`)
+    return
+  }
+  openCreate(type)
 }
 
 /* ---------------- 新建 / 编辑 ---------------- */
@@ -205,11 +244,12 @@ interface TaskFormState {
   paramRows: ParamRow[]
   schedType: SchedType
   cron: string
-  intervalWeeks: string
-  intervalDays: string
-  intervalHours: string
-  intervalMinutes: string
-  intervalSeconds: string
+  /** 固定间隔各段（null = 未填；组装 schedule 时跳过空与 0） */
+  intervalWeeks: number | null
+  intervalDays: number | null
+  intervalHours: number | null
+  intervalMinutes: number | null
+  intervalSeconds: number | null
   runAt: string | null
   timeout: number | null
   retries: number | null
@@ -231,11 +271,11 @@ const emptyForm = (): TaskFormState => ({
   paramRows: [],
   schedType: 'cron',
   cron: '',
-  intervalWeeks: '',
-  intervalDays: '',
-  intervalHours: '',
-  intervalMinutes: '',
-  intervalSeconds: '',
+  intervalWeeks: null,
+  intervalDays: null,
+  intervalHours: null,
+  intervalMinutes: null,
+  intervalSeconds: null,
   runAt: null,
   timeout: null,
   retries: 0,
@@ -245,14 +285,36 @@ const emptyForm = (): TaskFormState => ({
 
 const form = reactive<TaskFormState>(emptyForm())
 
-function openCreate(): void {
+/** 任务类型标签组（sql/procedure；http/python 走全屏编辑器；computed 保证切语言实时更新） */
+const taskTypeOptions = computed(() => [
+  { value: 'sql', label: t('uitasks.typeSql'), tone: 'neutral' as const },
+  { value: 'procedure', label: t('uitasks.typeProcedure'), tone: 'info' as const },
+])
+
+/** 数据源下拉选项（驱动未安装带标记；空列表给占位项） */
+const datasourceOptions = computed(() =>
+  datasources.value.length
+    ? datasources.value.map((ds) => ({
+        label: `${ds.name}${ds.driver_installed === false ? t('uitasks.driverMissingTag') : ''}`,
+        value: ds.name,
+      }))
+    : [{ label: t('uitasks.noDatasources'), value: '' }],
+)
+
+function openCreate(type: UiTaskType = 'sql'): void {
   editing.value = null
   Object.assign(form, emptyForm())
+  form.task_type = type === 'procedure' ? 'procedure' : 'sql'
   if (datasources.value.length && !form.datasource) form.datasource = datasources.value[0].name
   formOpen.value = true
 }
 
 function openEdit(row: UiPipeline): void {
+  // http / python 布局差异大，走全屏编辑页；sql / procedure 走旧弹窗
+  if (EDITOR_TYPES.includes(row.task_type)) {
+    void router.push(`/ui-tasks/edit/${encodeURIComponent(row.id)}`)
+    return
+  }
   editing.value = row
   Object.assign(form, emptyForm())
   form.id = row.id
@@ -268,11 +330,11 @@ function openEdit(row: UiPipeline): void {
   const sched = row.schedule as Record<string, unknown> | null
   if (sched && sched.type === 'interval') {
     form.schedType = 'interval'
-    form.intervalWeeks = sched.weeks != null ? String(sched.weeks) : ''
-    form.intervalDays = sched.days != null ? String(sched.days) : ''
-    form.intervalHours = sched.hours != null ? String(sched.hours) : ''
-    form.intervalMinutes = sched.minutes != null ? String(sched.minutes) : ''
-    form.intervalSeconds = sched.seconds != null ? String(sched.seconds) : ''
+    form.intervalWeeks = sched.weeks != null ? Number(sched.weeks) : null
+    form.intervalDays = sched.days != null ? Number(sched.days) : null
+    form.intervalHours = sched.hours != null ? Number(sched.hours) : null
+    form.intervalMinutes = sched.minutes != null ? Number(sched.minutes) : null
+    form.intervalSeconds = sched.seconds != null ? Number(sched.seconds) : null
   } else if (sched && sched.type === 'date') {
     form.schedType = 'date'
     form.runAt = String(sched.run_at ?? '') || null
@@ -334,7 +396,7 @@ function buildParams(): Record<string, string> | null {
 /** 组装 schedule 字段：仅 interval / date 走 schedule（后端与 cron 二选一），cron 沿用旧字段 */
 function buildSchedule(): Record<string, unknown> | null {
   if (form.schedType === 'interval') {
-    const pairs: [string, string][] = [
+    const pairs: [string, number | null][] = [
       ['weeks', form.intervalWeeks],
       ['days', form.intervalDays],
       ['hours', form.intervalHours],
@@ -342,11 +404,8 @@ function buildSchedule(): Record<string, unknown> | null {
       ['seconds', form.intervalSeconds],
     ]
     const fields: Record<string, number> = {}
-    for (const [key, raw] of pairs) {
-      const text = String(raw ?? '').trim()
-      if (!text) continue
-      const value = Number(text)
-      if (Number.isFinite(value) && value > 0) fields[key] = value
+    for (const [key, value] of pairs) {
+      if (value != null && Number.isFinite(value) && value > 0) fields[key] = value
     }
     return Object.keys(fields).length ? { type: 'interval', ...fields } : null
   }
@@ -433,7 +492,7 @@ async function openPreview(): Promise<void> {
   previewOpen.value = true
   try {
     const result = await previewUiSql({
-      task_type: form.task_type,
+      task_type: form.task_type === 'procedure' ? 'procedure' : 'sql',
       sql_text: form.sql_text,
       params: buildParams(),
     })
@@ -491,7 +550,7 @@ async function confirmDelete(): Promise<void> {
       :subtitle="t('uitasks.subtitle')"
     >
       <template #actions>
-        <Btn size="sm" variant="primary" @click="openCreate">{{ t('uitasks.createTask') }}</Btn>
+        <TaskTypeMenu @select="onMenuSelect" />
       </template>
     </PageHeader>
 
@@ -511,7 +570,7 @@ async function confirmDelete(): Promise<void> {
         :title="t('uitasks.emptyTitle')"
         :description="t('uitasks.emptyDesc')"
       >
-        <Btn size="sm" variant="primary" @click="openCreate">{{ t('uitasks.createTask') }}</Btn>
+        <TaskTypeMenu @select="onMenuSelect" />
       </Empty>
       <div v-else class="table-scroll">
         <table class="task-table">
@@ -538,11 +597,14 @@ async function confirmDelete(): Promise<void> {
                 <div v-if="row.description" class="task-desc">{{ row.description }}</div>
               </td>
               <td>
-                <span class="fd-tag" :class="row.task_type === 'procedure' ? 'fd-tag--info' : 'fd-tag--neutral'">
-                  {{ row.task_type === 'procedure' ? t('uitasks.typeProcedure') : t('uitasks.typeSql') }}
+                <span class="fd-tag" :class="TYPE_TAGS[row.task_type]">
+                  {{ t(TYPE_LABELS[row.task_type]) }}
                 </span>
               </td>
-              <td><code class="task-ds">{{ row.datasource }}</code></td>
+              <td>
+                <code v-if="targetText(row)" class="task-ds">{{ targetText(row) }}</code>
+                <span v-else class="task-dim">{{ t('uitasks.noTarget') }}</span>
+              </td>
               <td class="col-cron">
                 <code v-if="schedText(row)" class="task-cron" :title="schedText(row)">{{ schedText(row) }}</code>
                 <span v-else class="task-dim">{{ t('uitasks.manualOnly') }}</span>
@@ -611,32 +673,27 @@ async function confirmDelete(): Promise<void> {
         <div class="form__grid">
           <div class="form__field">
             <span class="form__label">{{ t('uitasks.fieldType') }}</span>
-            <div class="type-checks">
-              <label class="type-check" :class="{ 'type-check--checked': form.task_type === 'sql' }">
-                <input v-model="form.task_type" type="radio" value="sql" />
-                <span class="fd-tag fd-tag--neutral">{{ t('uitasks.typeSql') }}</span>
-              </label>
-              <label class="type-check" :class="{ 'type-check--checked': form.task_type === 'procedure' }">
-                <input v-model="form.task_type" type="radio" value="procedure" />
-                <span class="fd-tag fd-tag--info">{{ t('uitasks.typeProcedure') }}</span>
-              </label>
-            </div>
+            <TagRadioGroup
+              :model-value="form.task_type"
+              :options="taskTypeOptions"
+              @update:model-value="(v) => (form.task_type = v as UiTaskType)"
+            />
           </div>
 
-          <label class="form__field">
+          <!-- div 而非 label：label 会把区域内的点击转发给 NSelect 内部 input，
+               点「测试连接」旁的提示文字也会误开下拉 -->
+          <div class="form__field">
             <span class="form__label">{{ t('uitasks.fieldDatasource') }} <span class="form__star">*</span></span>
-            <select
-              v-model="form.datasource"
-              class="fd-input form-input"
-              @change="onDatasourceChange"
-            >
-              <option v-if="!datasources.length" value="">{{ t('uitasks.noDatasources') }}</option>
-              <option
-                v-for="ds in datasources"
-                :key="ds.name"
-                :value="ds.name"
-              >{{ ds.name }}{{ ds.driver_installed === false ? t('uitasks.driverMissingTag') : '' }}</option>
-            </select>
+            <NSelect
+              :value="form.datasource"
+              :options="datasourceOptions"
+              @update:value="
+                (v) => {
+                  form.datasource = String(v)
+                  onDatasourceChange()
+                }
+              "
+            />
             <p v-if="driverWarn" class="form__hint form__hint--warn">{{ driverWarn }}</p>
             <div class="ds-test">
               <Btn
@@ -653,7 +710,7 @@ async function confirmDelete(): Promise<void> {
             </div>
             <p v-if="dsTestError" class="form__hint form__hint--warn">{{ dsTestError }}</p>
             <span class="form__hint">{{ t('uitasks.datasourceHint') }}</span>
-          </label>
+          </div>
         </div>
 
         <label class="form__field">
@@ -685,85 +742,8 @@ async function confirmDelete(): Promise<void> {
           <span class="form__hint">{{ t('uitasks.paramsHint') }}</span>
         </div>
 
-        <!-- 调度：类型选择 + 按类型切换编辑器（cron 多时刻 / 固定间隔 / 一次性），仅手动不配 -->
-        <div class="form__field">
-          <span class="form__label">{{ t('uitasks.schedType') }}</span>
-          <div class="type-checks">
-            <label class="type-check" :class="{ 'type-check--checked': form.schedType === 'none' }">
-              <input v-model="form.schedType" type="radio" value="none" />
-              <span class="fd-tag fd-tag--neutral">{{ t('uitasks.schedNone') }}</span>
-            </label>
-            <label class="type-check" :class="{ 'type-check--checked': form.schedType === 'cron' }">
-              <input v-model="form.schedType" type="radio" value="cron" />
-              <span class="fd-tag fd-tag--neutral">{{ t('uitasks.schedCron') }}</span>
-            </label>
-            <label class="type-check" :class="{ 'type-check--checked': form.schedType === 'interval' }">
-              <input v-model="form.schedType" type="radio" value="interval" />
-              <span class="fd-tag fd-tag--info">{{ t('uitasks.schedInterval') }}</span>
-            </label>
-            <label class="type-check" :class="{ 'type-check--checked': form.schedType === 'date' }">
-              <input v-model="form.schedType" type="radio" value="date" />
-              <span class="fd-tag fd-tag--warning">{{ t('uitasks.schedDate') }}</span>
-            </label>
-          </div>
-        </div>
-
-        <label v-if="form.schedType === 'cron'" class="form__field">
-          <span class="form__label">{{ t('uitasks.fieldCron') }}</span>
-          <textarea v-model="form.cron" class="fd-input fd-input--mono form-textarea form-textarea--short" rows="2" placeholder="0 7 * * *"></textarea>
-          <span class="form__hint">{{ t('uitasks.cronHint') }}</span>
-        </label>
-
-        <div v-if="form.schedType === 'interval'" class="form__field">
-          <span class="form__label">{{ t('uitasks.fieldInterval') }}</span>
-          <div class="interval-row">
-            <label class="interval-unit">
-              <input v-model="form.intervalWeeks" class="fd-input form-input" type="number" min="0" placeholder="0" />
-              <span>{{ t('uitasks.unitWeek') }}</span>
-            </label>
-            <label class="interval-unit">
-              <input v-model="form.intervalDays" class="fd-input form-input" type="number" min="0" placeholder="0" />
-              <span>{{ t('uitasks.unitDay') }}</span>
-            </label>
-            <label class="interval-unit">
-              <input v-model="form.intervalHours" class="fd-input form-input" type="number" min="0" placeholder="0" />
-              <span>{{ t('uitasks.unitHour') }}</span>
-            </label>
-            <label class="interval-unit">
-              <input v-model="form.intervalMinutes" class="fd-input form-input" type="number" min="0" placeholder="0" />
-              <span>{{ t('uitasks.unitMinute') }}</span>
-            </label>
-            <label class="interval-unit">
-              <input v-model="form.intervalSeconds" class="fd-input form-input" type="number" min="0" placeholder="0" />
-              <span>{{ t('uitasks.unitSecond') }}</span>
-            </label>
-          </div>
-          <span class="form__hint">{{ t('uitasks.intervalHint') }}</span>
-        </div>
-
-        <div v-if="form.schedType === 'date'" class="form__field">
-          <span class="form__label">{{ t('uitasks.fieldRunAt') }}</span>
-          <DatePickerField v-model="form.runAt" type="datetime" class="form-input" />
-          <span class="form__hint">{{ t('uitasks.runAtHint') }}</span>
-        </div>
-
-        <div class="form__grid form__grid--2">
-          <label class="form__field">
-            <span class="form__label">{{ t('uitasks.fieldTimeout') }}</span>
-            <input v-model="form.timeout" class="fd-input form-input" type="number" min="0" :placeholder="t('uitasks.noLimit')" />
-          </label>
-
-          <div class="form__grid form__grid--2 form__grid--flush">
-            <label class="form__field">
-              <span class="form__label">{{ t('uitasks.fieldRetries') }}</span>
-              <input v-model="form.retries" class="fd-input form-input" type="number" min="0" />
-            </label>
-            <label class="form__field">
-              <span class="form__label">{{ t('uitasks.fieldRetryDelay') }}</span>
-              <input v-model="form.retry_delay" class="fd-input form-input" type="number" min="0" step="0.1" />
-            </label>
-          </div>
-        </div>
+        <!-- 调度 + 超时/重试：与全屏编辑器共用的 SchedulingFields -->
+        <SchedulingFields :state="form" />
 
         <div class="form__field form__field--row">
           <span class="form__label">{{ t('uitasks.fieldEnabled') }}</span>
@@ -795,6 +775,7 @@ async function confirmDelete(): Promise<void> {
       :open="backfillTarget !== null"
       :pipeline-id="backfillTarget?.id ?? ''"
       :pipeline-name="backfillTarget?.name ?? ''"
+      :task-type="backfillTarget?.task_type"
       @close="backfillTarget = null"
     />
 
@@ -929,18 +910,6 @@ async function confirmDelete(): Promise<void> {
   gap: 12px;
 }
 
-.form__grid--3 {
-  grid-template-columns: 1.4fr 0.8fr 1.2fr;
-}
-
-.form__grid--2 {
-  grid-template-columns: 1fr 1fr;
-}
-
-.form__grid--flush {
-  gap: 8px;
-}
-
 .form__field {
   display: flex;
   flex-direction: column;
@@ -1005,59 +974,6 @@ async function confirmDelete(): Promise<void> {
   font-size: 12.5px;
   line-height: 1.6;
   resize: vertical;
-}
-
-.form-textarea--short {
-  resize: none;
-}
-
-.type-checks,
-.type-check {
-  display: flex;
-  gap: 8px;
-}
-
-.type-check {
-  align-items: center;
-  cursor: pointer;
-  padding: 4px 8px;
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-  transition: var(--transition-fast);
-}
-
-.type-check input {
-  accent-color: var(--accent);
-}
-
-.type-check--checked {
-  border-color: var(--accent-line);
-  background: var(--accent-soft);
-}
-
-/* 固定间隔：单位输入行 */
-.interval-row {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.interval-unit {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: 1;
-  min-width: 0;
-}
-
-.interval-unit .form-input {
-  width: 100%;
-}
-
-.interval-unit > span {
-  flex: none;
-  font-size: 12px;
-  color: var(--text-muted);
 }
 
 .param-row {

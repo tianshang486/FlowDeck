@@ -13,6 +13,7 @@ FLOWDECK_STORAGE_DIR 指向 tempfile.mkdtemp），不污染项目根的 data/ �
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -472,6 +473,101 @@ def t10_pause_resume(client):
     )
 
 
+def t11_ui_http_python(client):
+    print("== 11. UI 在线配置：HTTP / Python 任务真跑一次 ==")
+    # HTTP：打自身 /api/health（无外部依赖），状态码 + json_checks 双重判定
+    http_body = {
+        "id": "demo_ui_http",
+        "name": "HTTP 自检",
+        "task_type": "http",
+        "sql_text": "",
+        "datasource": "",
+        "request": {
+            "version": 1,
+            "method": "GET",
+            "url": f"{BASE_URL}/api/health",
+            "query": [],
+            "headers": [],
+            "auth": {"type": "none"},
+            "body": {"mode": "none"},
+            "options": {
+                "timeout_seconds": 5,
+                "verify_tls": True,
+                "follow_redirects": True,
+                "max_redirects": 5,
+            },
+            "verify": {
+                "status_codes": "200-299",
+                "json_checks": [
+                    {"path": "$.status", "op": "equals", "value": "ok", "enabled": True}
+                ],
+            },
+            "response": {
+                "truncate_kb": 16,
+                "capture_headers": ["Content-Type"],
+                "store_body": "json",
+            },
+        },
+        "enabled": True,
+    }
+    r = client.post("/api/ui-pipelines", json=http_body)
+    check(
+        "创建 HTTP 在线任务 200 且已注册",
+        r.status_code == 200 and r.json().get("registered") is True,
+        r.text[:200],
+    )
+    run_id = client.post("/api/pipelines/demo_ui_http/run", json={}).json().get("run_id")
+    run = wait_status(client, run_id, {"succeeded", "failed"})
+    out = client.get(f"/api/runs/{run_id}/data/demo_ui_http").json()
+    check(
+        "HTTP 在线任务运行成功 + 输出状态码/断言明细",
+        run.get("status") == "succeeded"
+        and out.get("status_code") == 200
+        and (out.get("verify") or {}).get("passed") is True,
+        str(out)[:200],
+    )
+
+    # Python：${data_date} 渲染 + result 落盘
+    py_body = {
+        "id": "demo_ui_py",
+        "name": "Python 自检",
+        "task_type": "python",
+        "sql_text": (
+            "logger.info('demo python task')\n"
+            "result = {'sum': 1 + 2, 'd': '${data_date}'}\n"
+        ),
+        "datasource": "",
+        "enabled": True,
+    }
+    r = client.post("/api/ui-pipelines", json=py_body)
+    check(
+        "创建 Python 在线任务 200 且已注册",
+        r.status_code == 200 and r.json().get("registered") is True,
+        r.text[:200],
+    )
+    run_id = client.post("/api/pipelines/demo_ui_py/run", json={}).json().get("run_id")
+    run = wait_status(client, run_id, {"succeeded", "failed"})
+    out = client.get(f"/api/runs/{run_id}/data/demo_ui_py").json()
+    result = out.get("result") or {}
+    check(
+        "Python 在线任务运行成功 + result 落盘（变量已渲染）",
+        run.get("status") == "succeeded"
+        and result.get("sum") == 3
+        and re.match(r"\d{4}-\d{2}-\d{2}", result.get("d", "")) is not None,
+        str(out)[:200],
+    )
+
+    for pipeline_id in ("demo_ui_http", "demo_ui_py"):
+        client.delete(f"/api/ui-pipelines/{pipeline_id}")
+    check(
+        "清理在线任务（列表已移除）",
+        all(
+            p.get("id") not in ("demo_ui_http", "demo_ui_py")
+            for p in client.get("/api/pipelines").json()["pipelines"]
+        ),
+    )
+
+
 def cleanup_notification_rules(client):
     print("== 清理测试期间产生的通知规则 ==")
     rules = client.get("/api/notifications").json().get("rules", [])
@@ -513,6 +609,7 @@ def main() -> int:
         t8_dashboard(client)
         t9_stats(client)
         t10_pause_resume(client)
+        t11_ui_http_python(client)
         cleanup_notification_rules(client)
     finally:
         client.close()

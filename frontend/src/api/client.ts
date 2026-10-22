@@ -7,14 +7,17 @@
    ============================================================ */
 
 import type {
+  ApiCredential,
   BackfillResult,
   CleanupResult,
   DashboardSummary,
   HealthInfo,
+  HttpRequestSpec,
   LogLine,
   NotificationRule,
   NotificationRuleInput,
   NotificationRulesPage,
+  ParamDef,
   PipelineDetail,
   PipelineListItem,
   PipelinePausedResult,
@@ -34,9 +37,14 @@ import type {
   TaskRun,
   TriggerDisabledResult,
   TriggerNextRuns,
+  UiHttpTestResult,
   UiPipeline,
   UiPipelineInput,
   UiPreviewResult,
+  UiPythonTestResult,
+  UiRenderResult,
+  UiParamExtractResult,
+  UiTaskType,
 } from './types'
 
 const API_BASE = '/api'
@@ -462,6 +470,56 @@ export function backfillUiPipeline(id: string, startDate: string, endDate: strin
     method: 'POST',
     body: { start_date: startDate, end_date: endDate },
   })
+}
+
+/* ---------------- UI Task Tools（HTTP / Python 编辑期辅助） ---------------- */
+
+/** GET /api/ui-pipelines/credentials 响应（摘要绝不含密文） */
+export function getUiCredentials(
+  signal?: AbortSignal,
+): Promise<{ credentials: ApiCredential[] }> {
+  return request<{ credentials: ApiCredential[] }>('/ui-pipelines/credentials', { signal })
+}
+
+/** 渲染预览（只渲染不执行）：http 出脱敏请求，python 出渲染后脚本 + syntax_ok */
+export function renderUiTask(body: {
+  task_type: 'http' | 'python'
+  sql_text?: string
+  request?: HttpRequestSpec | null
+  credential?: string | null
+  param_defs?: ParamDef[] | null
+  var_overrides?: Record<string, string> | null
+}): Promise<UiRenderResult> {
+  return request<UiRenderResult>('/ui-pipelines/render', { method: 'POST', body })
+}
+
+/** 测试 HTTP 请求：真实发一次（失败也 200 + ok:false） */
+export function testUiHttp(body: {
+  request: HttpRequestSpec
+  credential?: string | null
+  param_defs?: ParamDef[] | null
+  var_overrides?: Record<string, string> | null
+}): Promise<UiHttpTestResult> {
+  return request<UiHttpTestResult>('/ui-pipelines/http/test', { method: 'POST', body })
+}
+
+/** 测试 Python 脚本：真跑一次（线程池 + 超时早退） */
+export function testUiPython(body: {
+  script: string
+  param_defs?: ParamDef[] | null
+  var_overrides?: Record<string, string> | null
+}): Promise<UiPythonTestResult> {
+  return request<UiPythonTestResult>('/ui-pipelines/python/test', { method: 'POST', body })
+}
+
+/** 按用声明：从任务主体提取参数建议（AST / 正则，只解析不执行） */
+export function extractUiParams(body: {
+  task_type: UiTaskType
+  sql_text?: string
+  request?: HttpRequestSpec | null
+  extra_texts?: string[] | null
+}): Promise<UiParamExtractResult> {
+  return request<UiParamExtractResult>('/ui-pipelines/params/extract', { method: 'POST', body })
 }
 
 /* ---------------- Dashboard ---------------- */

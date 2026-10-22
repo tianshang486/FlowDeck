@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /* ============================================================
-   ToggleSwitch：通知规则启用开关（v-model）
-   样式语系对齐 pipeline/ParamsForm 的 pf-switch
+   ToggleSwitch：通用启用开关（v-model）
+   通知规则 / 任务启用 / 运行参数 boolean 字段共用
    ============================================================ */
 defineProps<{
   modelValue: boolean

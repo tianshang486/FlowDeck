@@ -8,6 +8,7 @@ run 重跑与断点续跑）、uvicorn 子进程冒烟。
 """
 
 import asyncio
+import http.server
 import json
 import logging
 import os
@@ -16,7 +17,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.parse
 import warnings
 from pathlib import Path
 
@@ -643,6 +646,1164 @@ def test_subprocess() -> None:
             proc.kill()
 
 
+_SERVER_RECEIVED: list = []
+"""验证 HTTP 服务收到的请求列表（main 起服务后绑定为该服务的 received）。"""
+
+
+def _start_verify_http_server():
+    """起一个 stdlib ThreadingHTTPServer（随机端口）供 HTTP 任务验证。
+
+    返回 ``(httpd, base_url, received)``；``received`` 记录每个收到的请求
+    （method / path / query / headers / body），供断言变量渲染与认证头。
+    """
+    received: list = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        server_version = "FlowDeckVerify/1.0"
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):  # 静音访问日志
+            pass
+
+        def _send_json(self, status, payload):
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("X-Verify-Header", "present")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _handle(self, method):
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b""
+            parsed = urllib.parse.urlparse(self.path)
+            query = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
+            received.append(
+                {
+                    "method": method,
+                    "path": parsed.path,
+                    "query": query,
+                    "headers": {k: v for k, v in self.headers.items()},
+                    "body": raw.decode("utf-8", "replace"),
+                }
+            )
+            if parsed.path == "/ok":
+                self._send_json(200, {"code": 0, "msg": "ok", "items": [1, 2, 3]})
+            elif parsed.path == "/echo":
+                try:
+                    parsed_body = json.loads(raw.decode("utf-8")) if raw else None
+                except ValueError:
+                    parsed_body = raw.decode("utf-8", "replace")
+                self._send_json(
+                    200,
+                    {
+                        "method": method,
+                        "query": query,
+                        "body": parsed_body,
+                        "auth": self.headers.get("Authorization"),
+                        "custom": self.headers.get("X-Custom"),
+                    },
+                )
+            elif parsed.path == "/slow":
+                time.sleep(float(query.get("seconds") or "2"))
+                self._send_json(200, {"code": 0})
+            elif parsed.path == "/500":
+                self._send_json(500, {"code": 500, "msg": "boom"})
+            elif parsed.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", "/ok")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            elif parsed.path == "/big":
+                self._send_json(200, {"blob": "x" * 40000})
+            elif parsed.path == "/token":
+                self._send_json(
+                    200, {"access_token": "tok-oauth-verify", "expires_in": 3600}
+                )
+            else:
+                self._send_json(404, {"msg": "not found"})
+
+        do_GET = lambda self: self._handle("GET")  # noqa: E731
+        do_POST = lambda self: self._handle("POST")  # noqa: E731
+        do_PUT = lambda self: self._handle("PUT")  # noqa: E731
+        do_PATCH = lambda self: self._handle("PATCH")  # noqa: E731
+        do_DELETE = lambda self: self._handle("DELETE")  # noqa: E731
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd, f"http://127.0.0.1:{port}", received
+
+
+def _install_verify_credentials(base_url: str) -> None:
+    """把 5 个凭证塞进配置（模拟用户 yaml），密文只在这里出现。"""
+    from flowdeck.config import (
+        ApiKeyCredential,
+        BasicCredential,
+        BearerCredential,
+        OAuth2ClientCredentials,
+        settings,
+    )
+
+    settings.api_credentials.update(
+        {
+            "verify_basic": BasicCredential(
+                type="basic", username="alice", password="pw-basic-secret"
+            ),
+            "verify_bearer": BearerCredential(type="bearer", token="tok-bearer-secret"),
+            "verify_key_header": ApiKeyCredential(
+                type="api_key", key="X-API-Key", value="key-header-secret", in_="header"
+            ),
+            "verify_key_query": ApiKeyCredential(
+                type="api_key", key="api_key", value="key-query-secret", in_="query"
+            ),
+            "verify_oauth": OAuth2ClientCredentials(
+                type="oauth2_client_credentials",
+                token_url=f"{base_url}/token",
+                client_id="cid",
+                client_secret="cs-secret",
+                scope="read",
+            ),
+        }
+    )
+
+
+# 凭证密文集合：任何 UI 任务工具的响应体里都不允许出现
+VERIFY_SECRETS = (
+    "pw-basic-secret",
+    "tok-bearer-secret",
+    "key-header-secret",
+    "key-query-secret",
+    "cs-secret",
+)
+
+
+def _http_request(url: str, **overrides) -> dict:
+    """构造一份合法的 HttpRequestSpec dict（默认最简，按需覆盖）。"""
+    spec = {
+        "version": 1,
+        "method": "GET",
+        "url": url,
+        "query": [],
+        "headers": [],
+        "auth": {"type": "none"},
+        "body": {"mode": "none"},
+        "options": {
+            "timeout_seconds": 5,
+            "verify_tls": True,
+            "follow_redirects": True,
+            "max_redirects": 5,
+        },
+        "verify": {"status_codes": "200-299", "json_checks": []},
+        "response": {
+            "truncate_kb": 16,
+            "capture_headers": [],
+            "store_body": "json",
+        },
+    }
+    spec.update(overrides)
+    return spec
+
+
+def test_ui_credentials(client):
+    print("== UI 任务：凭证列表（摘要不含密文） ==")
+    r = client.get("/api/ui-pipelines/credentials")
+    check("GET credentials 200", r.status_code == 200, r.text[:160])
+    creds = {c["name"]: c for c in r.json().get("credentials", [])}
+    check(
+        "凭证摘要齐 5 条（4 种类型）",
+        {"verify_basic", "verify_bearer", "verify_key_header",
+         "verify_key_query", "verify_oauth"} <= set(creds),
+        str(sorted(creds)),
+    )
+    check(
+        "basic 摘要含用户名且 type=basic",
+        creds["verify_basic"]["type"] == "basic"
+        and "alice" in creds["verify_basic"]["summary"],
+        str(creds["verify_basic"]),
+    )
+    check(
+        "api_key(header) 摘要标明位置与键名",
+        creds["verify_key_header"]["type"] == "api_key"
+        and "X-API-Key" in creds["verify_key_header"]["summary"],
+        str(creds["verify_key_header"]),
+    )
+    check(
+        "oauth2 摘要含 token_url 不含 client_secret",
+        creds["verify_oauth"]["type"] == "oauth2_client_credentials"
+        and creds["verify_oauth"].get("token_url", "").endswith("/token"),
+        str(creds["verify_oauth"]),
+    )
+    check(
+        "凭证密文绝不出现在响应体（安全断言）",
+        all(s not in r.text for s in VERIFY_SECRETS),
+        r.text[:200],
+    )
+
+
+def test_ui_param_defs(client):
+    print("== UI 任务：声明式动态参数（四类共用） ==")
+    script = (
+        "result = {\n"
+        "    'region': '${region}',\n"
+        "    'mandatory': '${mandatory}',\n"
+        "    'date': '${data_date}',\n"
+        "}\n"
+    )
+    defs = [
+        {"name": "region", "default": "cn-east", "required": False,
+         "description": "区域（有默认值）"},
+        {"name": "mandatory", "default": None, "required": True,
+         "description": "必填参数（无默认值）"},
+    ]
+    body = {
+        "id": "api_ui_py_params",
+        "name": "参数任务",
+        "task_type": "python",
+        "sql_text": script,
+        "datasource": "",
+        "cron": None,
+        "param_defs": defs,
+        "enabled": True,
+    }
+    r = client.post("/api/ui-pipelines", json=body)
+    check("带 param_defs 创建 python 任务 200", r.status_code == 200, r.text[:200])
+    check("创建返回 registered=true", r.json().get("registered") is True, r.text[:200])
+
+    row = next(
+        i for i in client.get("/api/ui-pipelines").json()["items"]
+        if i["id"] == "api_ui_py_params"
+    )
+    check(
+        "param_defs 原样回读",
+        row["param_defs"] == defs,
+        str(row["param_defs"]),
+    )
+
+    schema = client.get("/api/pipelines/api_ui_py_params").json().get("params_schema", {})
+    props = (schema.get("properties") or schema.get("fields") or {})
+    check(
+        "params_schema 自动带自定义参数（立即运行弹窗零改动）",
+        "region" in json.dumps(schema, ensure_ascii=False)
+        and "mandatory" in json.dumps(schema, ensure_ascii=False),
+        json.dumps(schema, ensure_ascii=False)[:200],
+    )
+
+    # 三级取值优先级：运行传入 > 参数默认值 > 内置时间变量
+    r = client.post(
+        "/api/pipelines/api_ui_py_params/run", json={"params": {"mandatory": "M1"}}
+    )
+    check("运行（只传必填）200", r.status_code == 200, r.text[:160])
+    run_id = r.json()["run_id"]
+    run = wait_status(client, run_id, {"succeeded", "failed"})
+    check("运行成功（默认值兜住 region）", run.get("status") == "succeeded", str(run.get("status"))[:80])
+    data = client.get(f"/api/runs/{run_id}/data/api_ui_py_params").json()
+    check(
+        "参数默认值生效（region=cn-east）",
+        data.get("result", {}).get("region") == "cn-east",
+        str(data)[:200],
+    )
+    check(
+        "内置时间变量 data_date 生效（T-1）",
+        re.match(r"\d{4}-\d{2}-\d{2}", data.get("result", {}).get("date", "")) is not None,
+        str(data.get("result"))[:160],
+    )
+
+    r = client.post(
+        "/api/pipelines/api_ui_py_params/run",
+        json={"params": {"mandatory": "M1", "region": "cn-west"}},
+    )
+    run_id = r.json()["run_id"]
+    run = wait_status(client, run_id, {"succeeded", "failed"})
+    data = client.get(f"/api/runs/{run_id}/data/api_ui_py_params").json()
+    check(
+        "运行传入覆盖默认值（region=cn-west）",
+        run.get("status") == "succeeded"
+        and data.get("result", {}).get("region") == "cn-west",
+        str(data)[:200],
+    )
+
+    # 缺必填 → 执行前报错（run FAILED，错误指明参数名）
+    r = client.post("/api/pipelines/api_ui_py_params/run", json={"params": {}})
+    run_id = r.json()["run_id"]
+    run = wait_status(client, run_id, {"succeeded", "failed"})
+    check(
+        "缺必填参数 → run FAILED 且 error 指明参数名",
+        run.get("status") == "failed" and "mandatory" in (run.get("error") or ""),
+        str(run.get("error"))[:200],
+    )
+
+    # 嵌套默认值：default="${data_date}" 应解析为实际日期（而非字面量占位符）
+    nested_body = {
+        **body,
+        "id": "api_ui_py_nested",
+        "sql_text": "result = {'nd': '${nested_date}', 'dd': '${data_date}'}\n",
+        "param_defs": [
+            {"name": "nested_date", "default": "${data_date}", "required": False, "description": "嵌套默认值"},
+        ],
+    }
+    check(
+        "嵌套默认值任务创建 200",
+        client.post("/api/ui-pipelines", json=nested_body).status_code == 200,
+    )
+    r = client.post("/api/pipelines/api_ui_py_nested/run", json={})
+    run_id = r.json()["run_id"]
+    run = wait_status(client, run_id, {"succeeded", "failed"})
+    data = client.get(f"/api/runs/{run_id}/data/api_ui_py_nested").json()
+    result = data.get("result", {})
+    check(
+        "嵌套默认值解析为实际日期（nd == dd 且非字面量）",
+        run.get("status") == "succeeded"
+        and result.get("nd") == result.get("dd")
+        and "${" not in str(result.get("nd")),
+        str(data)[:200],
+    )
+
+    # 未声明的 override 仍拒绝（合法名白名单）
+    r = client.post(
+        "/api/pipelines/api_ui_py_params/run",
+        json={"params": {"mandatory": "M1", "nope": "x"}},
+    )
+    run_id = r.json()["run_id"]
+    run = wait_status(client, run_id, {"succeeded", "failed"})
+    check(
+        "未声明变量 override → run FAILED 且错误含「未知的时间变量」",
+        run.get("status") == "failed"
+        and "未知的时间变量" in (run.get("error") or ""),
+        str(run.get("error"))[:200],
+    )
+
+    # 非法参数定义：三种都应在创建时 422
+    check(
+        "参数名非法（1bad）→ 422",
+        client.post(
+            "/api/ui-pipelines",
+            json={**body, "id": "api_ui_bad_pd1",
+                  "param_defs": [{"name": "1bad", "default": None, "required": False, "description": ""}]},
+        ).status_code == 422,
+    )
+    check(
+        "参数名重复 → 422",
+        client.post(
+            "/api/ui-pipelines",
+            json={**body, "id": "api_ui_bad_pd2",
+                  "param_defs": [
+                      {"name": "a", "default": None, "required": False, "description": ""},
+                      {"name": "a", "default": None, "required": False, "description": ""},
+                  ]},
+        ).status_code == 422,
+    )
+    check(
+        "未知字段（defualt 拼错）→ 422",
+        client.post(
+            "/api/ui-pipelines",
+            json={**body, "id": "api_ui_bad_pd3",
+                  "param_defs": [{"name": "a", "defualt": "x"}]},
+        ).status_code == 422,
+    )
+
+    # 渲染预览：变量替换进脚本（不执行）
+    r = client.post(
+        "/api/ui-pipelines/render",
+        json={
+            "task_type": "python",
+            "sql_text": script,
+            "param_defs": defs,
+            "var_overrides": {"region": "cn-south", "mandatory": "M9"},
+        },
+    )
+    check("render python 200", r.status_code == 200, r.text[:200])
+    payload = r.json()
+    check(
+        "渲染后脚本含覆盖值 + syntax_ok=true",
+        payload.get("syntax_ok") is True
+        and "cn-south" in payload.get("script", "")
+        and "${" not in payload.get("script", ""),
+        str(payload)[:200],
+    )
+
+    # 旧 procedure 行（只有 params_json，无 param_defs）→ 平铺参数仍作为变量声明
+    from flowdeck.config import settings
+
+    settings.datasources["api_ds_pd"] = "sqlite://"
+    legacy = {
+        "id": "api_ui_proc_legacy",
+        "name": "旧存储过程",
+        "task_type": "procedure",
+        "sql_text": "dbo.usp_legacy",
+        "params": {"p1": "${data_date}"},
+        "datasource": "api_ds_pd",
+        "enabled": True,
+    }
+    r = client.post("/api/ui-pipelines", json=legacy)
+    check("旧 procedure 行（仅 params_json）创建 200", r.status_code == 200, r.text[:200])
+    schema = client.get("/api/pipelines/api_ui_proc_legacy").json().get("params_schema", {})
+    check(
+        "旧平铺参数降级为参数定义（p1 进 params_schema）",
+        "p1" in json.dumps(schema, ensure_ascii=False),
+        json.dumps(schema, ensure_ascii=False)[:200],
+    )
+    r = client.post(
+        "/api/ui-pipelines/preview",
+        json={"task_type": "procedure", "sql_text": "dbo.usp_legacy",
+              "params": {"p1": "${data_date}"}},
+    )
+    check("旧 procedure 预览 200（时间变量仍渲染）", r.status_code == 200, r.text[:160])
+    client.delete("/api/ui-pipelines/api_ui_proc_legacy")
+
+    client.delete("/api/ui-pipelines/api_ui_py_params")
+
+
+def test_ui_http_tasks(client, base_url):
+    print("== UI 任务：HTTP 请求（渲染/认证/校验/试跑） ==")
+
+    # ---------------- 渲染预览（脱敏） ----------------
+    spec = _http_request(
+        f"{base_url}/echo",
+        method="POST",
+        query=[{"key": "d", "value": "${data_date}", "enabled": True}],
+        headers=[
+            {"key": "X-Custom", "value": "${data_date}", "enabled": True},
+            {"key": "X-Secret", "value": "top-secret-value", "enabled": True, "secret": True},
+        ],
+        auth={"type": "credential"},
+        body={"mode": "json", "json": '{"d": "${data_date}"}'},
+        response={"truncate_kb": 16, "capture_headers": ["X-Verify-Header"], "store_body": "json"},
+    )
+    r = client.post(
+        "/api/ui-pipelines/render",
+        json={"task_type": "http", "request": spec, "credential": "verify_bearer",
+              "var_overrides": {"data_date": "2026-10-01"}},
+    )
+    check("render http 200", r.status_code == 200, r.text[:200])
+    rendered = r.json().get("request", {})
+    check(
+        "URL query 渲染变量（d=2026-10-01）",
+        rendered.get("query", {}).get("d") == "2026-10-01",
+        str(rendered.get("query")),
+    )
+    check(
+        "请求头渲染变量（X-Custom）",
+        rendered.get("headers", {}).get("X-Custom") == "2026-10-01",
+        str(rendered.get("headers")),
+    )
+    check(
+        "secret 请求头被脱敏为 ***",
+        rendered.get("headers", {}).get("X-Secret") == "***",
+        str(rendered.get("headers")),
+    )
+    check(
+        "body JSON 渲染变量",
+        "2026-10-01" in (rendered.get("body_text") or ""),
+        str(rendered.get("body_text")),
+    )
+    check(
+        "凭证密文不在渲染预览里（安全断言）",
+        all(s not in r.text for s in VERIFY_SECRETS),
+        r.text[:200],
+    )
+
+    # ---------------- 试跑：成功 + json_checks ----------------
+    r = client.post("/api/ui-pipelines/http/test", json={"request": _http_request(f"{base_url}/ok")})
+    body = r.json()
+    check(
+        "测试 /ok → ok:true + 200 + elapsed_ms 整数",
+        r.status_code == 200 and body.get("ok") is True
+        and body.get("status_code") == 200 and isinstance(body.get("elapsed_ms"), int),
+        r.text[:200],
+    )
+
+    ok_spec = _http_request(
+        f"{base_url}/ok",
+        verify={"status_codes": "200-299",
+                "json_checks": [{"path": "$.code", "op": "equals", "value": "0", "enabled": True},
+                                {"path": "$.items[1]", "op": "gt", "value": "1", "enabled": True}]},
+        response={"truncate_kb": 16, "capture_headers": ["X-Verify-Header", "x-not-there"], "store_body": "json"},
+    )
+    body = client.post("/api/ui-pipelines/http/test", json={"request": ok_spec}).json()
+    checks = (body.get("output") or {}).get("verify", {}).get("checks", [])
+    check(
+        "json_checks 全部通过 → ok:true",
+        body.get("ok") is True and all(c.get("passed") for c in checks) and len(checks) == 2,
+        str(checks)[:200],
+    )
+    check(
+        "capture_headers 白名单：命中回填 + 未命中不回填",
+        (body.get("output") or {}).get("response_headers") == {"X-Verify-Header": "present"},
+        str((body.get("output") or {}).get("response_headers")),
+    )
+
+    fail_spec = _http_request(
+        f"{base_url}/ok",
+        verify={"status_codes": "200-299",
+                "json_checks": [{"path": "$.code", "op": "equals", "value": "9", "enabled": True}]},
+    )
+    body = client.post("/api/ui-pipelines/http/test", json={"request": fail_spec}).json()
+    check(
+        "json_checks 不命中 → ok:false 且 error 指明路径",
+        body.get("ok") is False and "$.code" in (body.get("error") or ""),
+        str(body.get("error"))[:200],
+    )
+
+    # 状态码不在范围（/500）→ ok:false + 中文可操作文案
+    body = client.post("/api/ui-pipelines/http/test", json={"request": _http_request(f"{base_url}/500")}).json()
+    check(
+        "状态码 500 不在允许范围 → ok:false + 状态码文案",
+        body.get("ok") is False and "状态码" in (body.get("error") or "")
+        and body.get("status_code") == 500,
+        str(body.get("error"))[:200],
+    )
+
+    # ---------------- 重定向开关 ----------------
+    body = client.post(
+        "/api/ui-pipelines/http/test",
+        json={"request": _http_request(f"{base_url}/redirect")},
+    ).json()
+    check("跟随重定向 → 200", body.get("ok") is True and body.get("status_code") == 200,
+          str(body)[:160])
+    body = client.post(
+        "/api/ui-pipelines/http/test",
+        json={"request": _http_request(
+            f"{base_url}/redirect",
+            options={"timeout_seconds": 5, "verify_tls": True,
+                     "follow_redirects": False, "max_redirects": 5},
+        )},
+    ).json()
+    check(
+        "关闭重定向 → 302 直出（未跟随）",
+        body.get("ok") is False and body.get("status_code") == 302,
+        str(body)[:160],
+    )
+
+    # ---------------- body 截断 ----------------
+    body = client.post(
+        "/api/ui-pipelines/http/test",
+        json={"request": _http_request(
+            f"{base_url}/big",
+            response={"truncate_kb": 1, "capture_headers": [], "store_body": "json"},
+        )},
+    ).json()
+    out = body.get("output") or {}
+    check(
+        "响应体超上限 → body_truncated=true 且 body_bytes 更大",
+        out.get("body_truncated") is True and out.get("body_bytes", 0) > 1024,
+        str({k: out.get(k) for k in ("body_truncated", "body_bytes")}),
+    )
+
+    # ---------------- 变量渲染进 query / header / body ----------------
+    var_spec = _http_request(
+        f"{base_url}/echo",
+        method="POST",
+        query=[{"key": "d", "value": "${data_date}", "enabled": True}],
+        headers=[{"key": "X-Custom", "value": "v-${data_date}", "enabled": True}],
+        body={"mode": "json", "json": '{"d": "${data_date}"}'},
+    )
+    before = len(_SERVER_RECEIVED)
+    body = client.post(
+        "/api/ui-pipelines/http/test",
+        json={"request": var_spec, "var_overrides": {"data_date": "2026-09-30"}},
+    ).json()
+    rec = _SERVER_RECEIVED[-1]
+    check(
+        "变量渲染进 query/header/body 并被服务端收到",
+        body.get("ok") is True
+        and rec["query"].get("d") == "2026-09-30"
+        and rec["headers"].get("X-Custom") == "v-2026-09-30"
+        and json.loads(rec["body"]) == {"d": "2026-09-30"},
+        str(rec)[:240],
+    )
+    check("渲染请求确实到达服务端（计数 +1）", len(_SERVER_RECEIVED) == before + 1)
+
+    # ---------------- form / multipart / text 编码 ----------------
+    form_spec = _http_request(
+        f"{base_url}/echo",
+        method="POST",
+        body={"mode": "form",
+              "form": [{"key": "a", "value": "${data_date}", "enabled": True},
+                       {"key": "b", "value": "2", "enabled": True}]},
+    )
+    body = client.post("/api/ui-pipelines/http/test", json={"request": form_spec}).json()
+    rec = _SERVER_RECEIVED[-1]
+    check(
+        "form 编码：application/x-www-form-urlencoded + 去重键累加",
+        body.get("ok") is True
+        and rec["headers"].get("Content-Type", "").startswith("application/x-www-form-urlencoded")
+        and rec["body"].startswith("a=")
+        and "b=2" in rec["body"],
+        str(rec)[:240],
+    )
+
+    multipart_spec = _http_request(
+        f"{base_url}/echo",
+        method="POST",
+        body={"mode": "multipart",
+              "multipart": [{"key": "f", "value": "mv", "enabled": True}]},
+    )
+    body = client.post("/api/ui-pipelines/http/test", json={"request": multipart_spec}).json()
+    rec = _SERVER_RECEIVED[-1]
+    check(
+        "multipart 编码：multipart/form-data + 字段名/值",
+        body.get("ok") is True
+        and rec["headers"].get("Content-Type", "").startswith("multipart/form-data")
+        and 'name="f"' in rec["body"] and "mv" in rec["body"],
+        str(rec)[:240],
+    )
+
+    text_spec = _http_request(
+        f"{base_url}/echo",
+        method="POST",
+        body={"mode": "text", "text": "hello ${data_date}"},
+    )
+    body = client.post(
+        "/api/ui-pipelines/http/test",
+        json={"request": text_spec, "var_overrides": {"data_date": "2026-08-08"}},
+    ).json()
+    rec = _SERVER_RECEIVED[-1]
+    check(
+        "text 编码：默认 Content-Type text/plain + 渲染正文",
+        body.get("ok") is True
+        and rec["headers"].get("Content-Type", "").startswith("text/plain")
+        and rec["body"] == "hello 2026-08-08",
+        str(rec)[:240],
+    )
+
+    # ---------------- 认证：basic / bearer / api_key(header+query) ----------------
+    basic_spec = _http_request(
+        f"{base_url}/ok", auth={"type": "credential"}
+    )
+    body = client.post(
+        "/api/ui-pipelines/http/test",
+        json={"request": basic_spec, "credential": "verify_basic"},
+    ).json()
+    rec = _SERVER_RECEIVED[-1]
+    check(
+        "Basic 认证：Authorization: Basic ...",
+        body.get("ok") is True and rec["headers"].get("Authorization", "").startswith("Basic "),
+        str(rec["headers"].get("Authorization"))[:120],
+    )
+    check("basic 密文不出现在测试响应里", all(s not in json.dumps(body, ensure_ascii=False) for s in VERIFY_SECRETS))
+
+    body = client.post(
+        "/api/ui-pipelines/http/test",
+        json={"request": _http_request(f"{base_url}/ok", auth={"type": "credential"}),
+              "credential": "verify_bearer"},
+    ).json()
+    rec = _SERVER_RECEIVED[-1]
+    check(
+        "Bearer 认证：Authorization: Bearer <token>",
+        body.get("ok") is True and rec["headers"].get("Authorization") == "Bearer tok-bearer-secret",
+        str(rec["headers"].get("Authorization"))[:120],
+    )
+    check("bearer 密文不出现在测试响应里", all(s not in json.dumps(body, ensure_ascii=False) for s in VERIFY_SECRETS))
+
+    body = client.post(
+        "/api/ui-pipelines/http/test",
+        json={"request": _http_request(f"{base_url}/ok", auth={"type": "credential"}),
+              "credential": "verify_key_header"},
+    ).json()
+    rec = _SERVER_RECEIVED[-1]
+    check(
+        "api_key(header)：X-API-Key 头被服务端收到",
+        body.get("ok") is True and rec["headers"].get("X-API-Key") == "key-header-secret",
+        str(rec["headers"])[:200],
+    )
+    check("api_key(header) 密文不出现在测试响应里", all(s not in json.dumps(body, ensure_ascii=False) for s in VERIFY_SECRETS))
+
+    body = client.post(
+        "/api/ui-pipelines/http/test",
+        json={"request": _http_request(f"{base_url}/ok", auth={"type": "credential"}),
+              "credential": "verify_key_query"},
+    ).json()
+    rec = _SERVER_RECEIVED[-1]
+    check(
+        "api_key(query)：api_key 查询参数被服务端收到",
+        body.get("ok") is True and rec["query"].get("api_key") == "key-query-secret",
+        str(rec["query"])[:200],
+    )
+    check("api_key(query) 密文不出现在测试响应里", all(s not in json.dumps(body, ensure_ascii=False) for s in VERIFY_SECRETS))
+
+    # ---------------- OAuth2：换 token 且第二次命中缓存 ----------------
+    from flowdeck.tasks.http_executor import clear_token_cache
+
+    clear_token_cache()
+    token_hits_before = sum(1 for rec in _SERVER_RECEIVED if rec["path"] == "/token")
+    oauth_spec = _http_request(f"{base_url}/ok", auth={"type": "credential"})
+    r1 = client.post("/api/ui-pipelines/http/test", json={"request": oauth_spec, "credential": "verify_oauth"})
+    rec1 = _SERVER_RECEIVED[-1]
+    r2 = client.post("/api/ui-pipelines/http/test", json={"request": oauth_spec, "credential": "verify_oauth"})
+    rec2 = _SERVER_RECEIVED[-1]
+    token_hits_after = sum(1 for rec in _SERVER_RECEIVED if rec["path"] == "/token")
+    check(
+        "OAuth2 换 token → Bearer 生效",
+        r1.json().get("ok") is True
+        and rec1["headers"].get("Authorization") == "Bearer tok-oauth-verify"
+        and rec2["headers"].get("Authorization") == "Bearer tok-oauth-verify",
+        f"{rec1['headers'].get('Authorization')} / {rec2['headers'].get('Authorization')}",
+    )
+    check(
+        "OAuth2 token 缓存命中（token 端点仅被调 1 次）",
+        token_hits_after - token_hits_before == 1,
+        f"{token_hits_after - token_hits_before}",
+    )
+    check("client_secret 不出现在测试响应里", all(s not in r1.text + r2.text for s in VERIFY_SECRETS))
+
+    # ---------------- 超时与连接拒绝（中文转译） ----------------
+    slow_spec = _http_request(
+        f"{base_url}/slow?seconds=2",
+        options={"timeout_seconds": 0.5, "verify_tls": True,
+                 "follow_redirects": True, "max_redirects": 5},
+    )
+    body = client.post("/api/ui-pipelines/http/test", json={"request": slow_spec}).json()
+    check(
+        "请求超时 → ok:false + 中文超时文案",
+        body.get("ok") is False and "超时" in (body.get("error") or ""),
+        str(body.get("error"))[:200],
+    )
+
+    # 连接类错误的中文转译：直接喂 ConnectError（端口 9 在部分环境会被防火墙
+    # 丢弃成超时而非拒绝，故不依赖真实网络行为，改为确定性单测转译分支）
+    import httpx as _httpx
+
+    from flowdeck.tasks.http_executor import _translate_http_error
+
+    refused_msg = _translate_http_error(
+        _httpx.ConnectError(
+            "[WinError 10061] No connection could be made because the target "
+            "machine actively refused it"
+        ),
+        2,
+    )
+    check(
+        "连接被拒绝 → 中文可操作文案（ConnectError 转译分支）",
+        "连接被拒绝" in refused_msg,
+        refused_msg[:160],
+    )
+    dns_msg = _translate_http_error(
+        _httpx.ConnectError("[Errno 11001] getaddrinfo failed"), 2
+    )
+    check(
+        "DNS 解析失败 → 中文可操作文案（转译分支）",
+        "无法解析主机名" in dns_msg,
+        dns_msg[:160],
+    )
+
+    refused_spec = _http_request(
+        "http://127.0.0.1:9/ok",
+        options={"timeout_seconds": 2, "verify_tls": True,
+                 "follow_redirects": True, "max_redirects": 5},
+    )
+    body = client.post("/api/ui-pipelines/http/test", json={"request": refused_spec}).json()
+    check(
+        "不可达地址 → ok:false + 中文可操作文案（连接或超时）",
+        body.get("ok") is False
+        and any(k in (body.get("error") or "") for k in ("连接", "超时")),
+        str(body.get("error"))[:200],
+    )
+
+    # ---------------- verify_tls / 重定向配置真的落到 httpx.Client ----------------
+    import flowdeck.tasks.http_executor as hx
+
+    real_client = hx.httpx.Client
+    captured: dict = {}
+
+    def _capture_client(*args, **kwargs):
+        captured.update(kwargs)
+        return real_client(*args, **kwargs)
+
+    hx.httpx.Client = _capture_client
+    try:
+        tls_spec = _http_request(
+            f"{base_url}/ok",
+            options={"timeout_seconds": 5, "verify_tls": False,
+                     "follow_redirects": False, "max_redirects": 3},
+        )
+        client.post("/api/ui-pipelines/http/test", json={"request": tls_spec})
+    finally:
+        hx.httpx.Client = real_client
+    check(
+        "verify_tls=false / 重定向开关真正传给 httpx.Client（kwargs 断言）",
+        captured.get("verify") is False
+        and captured.get("follow_redirects") is False
+        and captured.get("max_redirects") == 3,
+        str(captured),
+    )
+
+    # ---------------- 创建校验矩阵（http） ----------------
+    base = {"id": "api_ui_http_bad", "name": "坏 HTTP", "task_type": "http",
+            "sql_text": "", "datasource": "", "request": _http_request(f"{base_url}/ok"),
+            "enabled": True}
+    check("http 带 datasource → 422",
+          client.post("/api/ui-pipelines", json={**base, "datasource": "api_ds"}).status_code == 422)
+    check("http 带 sql_text → 422",
+          client.post("/api/ui-pipelines", json={**base, "sql_text": "SELECT 1"}).status_code == 422)
+    check("http 带 params → 422",
+          client.post("/api/ui-pipelines", json={**base, "params": {"a": "1"}}).status_code == 422)
+    check("http 缺 request → 422",
+          client.post("/api/ui-pipelines", json={**base, "request": None}).status_code == 422)
+    check("http 认证=credential 但未选凭证 → 422",
+          client.post("/api/ui-pipelines",
+                      json={**base, "request": _http_request(f"{base_url}/ok", auth={"type": "credential"})}
+                      ).status_code == 422)
+    check("http 凭证未定义 → 422",
+          client.post("/api/ui-pipelines",
+                      json={**base, "credential": "nope",
+                            "request": _http_request(f"{base_url}/ok", auth={"type": "credential"})}
+                      ).status_code == 422)
+    check("http 认证=none 却带凭证 → 422",
+          client.post("/api/ui-pipelines", json={**base, "credential": "verify_bearer"}).status_code == 422)
+    check("http URL 无协议头 → 422",
+          client.post("/api/ui-pipelines",
+                      json={**base, "request": _http_request("127.0.0.1/ok")}
+                      ).status_code == 422)
+    check("http 状态码范围非法 → 422",
+          client.post("/api/ui-pipelines",
+                      json={**base, "request": _http_request(
+                          f"{base_url}/ok",
+                          verify={"status_codes": "abc", "json_checks": []})}
+                      ).status_code == 422)
+    check("http body JSON 非法 → 422（中文）",
+          client.post("/api/ui-pipelines",
+                      json={**base, "request": _http_request(
+                          f"{base_url}/echo", method="POST",
+                          body={"mode": "json", "json": "{not json}"})}
+                      ).status_code == 422)
+
+    # ---------------- 正式执行（与试跑同一条转链） ----------------
+    live = {**base, "id": "api_ui_http_live", "name": "HTTP 正式",
+            "request": _http_request(
+                f"{base_url}/ok",
+                verify={"status_codes": "200-299",
+                        "json_checks": [{"path": "$.code", "op": "equals", "value": "0", "enabled": True}]},
+                response={"truncate_kb": 16, "capture_headers": ["X-Verify-Header"], "store_body": "json"},
+            )}
+    r = client.post("/api/ui-pipelines", json=live)
+    check("创建 HTTP 任务 200 且已注册", r.status_code == 200 and r.json().get("registered") is True, r.text[:200])
+    r = client.post("/api/pipelines/api_ui_http_live/run", json={})
+    run_id = r.json().get("run_id")
+    run = wait_status(client, run_id, {"succeeded", "failed"})
+    out = client.get(f"/api/runs/{run_id}/data/api_ui_http_live").json()
+    check(
+        "HTTP 正式运行成功 + 输出含状态码/耗时/响应头",
+        run.get("status") == "succeeded"
+        and out.get("status_code") == 200
+        and isinstance(out.get("elapsed_ms"), int)
+        and out.get("response_headers", {}).get("X-Verify-Header") == "present",
+        str(out)[:240],
+    )
+
+    fail_live = {**live, "id": "api_ui_http_fail", "name": "HTTP 失败",
+                 "request": _http_request(f"{base_url}/500")}
+    r = client.post("/api/ui-pipelines", json=fail_live)
+    run_id = client.post("/api/pipelines/api_ui_http_fail/run", json={}).json().get("run_id")
+    run = wait_status(client, run_id, {"succeeded", "failed"})
+    check(
+        "HTTP 判定不通过 → run FAILED 且 error 指明状态码",
+        run.get("status") == "failed" and "状态码" in (run.get("error") or ""),
+        str(run.get("error"))[:200],
+    )
+
+    # 停用后 backfill 守卫（http 允许补数，但禁用态拒绝）
+    client.put("/api/ui-pipelines/api_ui_http_live",
+               json={**{k: v for k, v in live.items() if k != "id"}, "enabled": False})
+    r = client.post("/api/ui-pipelines/api_ui_http_live/backfill",
+                    json={"start_date": "2026-10-01", "end_date": "2026-10-01"})
+    check("禁用 HTTP 任务 backfill → 422", r.status_code == 422, r.text[:160])
+    client.put("/api/ui-pipelines/api_ui_http_live",
+               json={**{k: v for k, v in live.items() if k != "id"}, "enabled": True})
+    r = client.post("/api/ui-pipelines/api_ui_http_live/backfill",
+                    json={"start_date": "2026-10-02", "end_date": "2026-10-01"})
+    check(
+        "HTTP 任务 backfill 通过类型守卫（走到区间校验 422，非「类型无效」）",
+        r.status_code == 422 and "类型" not in r.text and "end_date" in r.text,
+        r.text[:200],
+    )
+
+    client.delete("/api/ui-pipelines/api_ui_http_live")
+    client.delete("/api/ui-pipelines/api_ui_http_fail")
+
+
+def test_ui_python_tasks(client):
+    print("== UI 任务：Python 脚本（语法/运行期错误/参数/结果落盘） ==")
+    script = (
+        "logger.info('start')\n"
+        "logger.warning('warn-line')\n"
+        "result = {'d': '${data_date}', 'n': 1 + 1}\n"
+    )
+    body = {
+        "id": "api_ui_py_live",
+        "name": "Python 正式",
+        "task_type": "python",
+        "sql_text": script,
+        "datasource": "",
+        "cron": None,
+        "enabled": True,
+    }
+    r = client.post("/api/ui-pipelines", json=body)
+    check("创建 python 任务 200 且已注册", r.status_code == 200 and r.json().get("registered") is True, r.text[:200])
+
+    r = client.post("/api/pipelines/api_ui_py_live/run", json={})
+    run_id = r.json().get("run_id")
+    run = wait_status(client, run_id, {"succeeded", "failed"})
+    out = client.get(f"/api/runs/{run_id}/data/api_ui_py_live").json()
+    check(
+        "python 运行成功 + result 落盘（n=2 且 data_date 已渲染）",
+        run.get("status") == "succeeded"
+        and out.get("result", {}).get("n") == 2
+        and re.match(r"\d{4}-\d{2}-\d{2}", out.get("result", {}).get("d", "")) is not None,
+        str(out)[:240],
+    )
+    check(
+        "logging 注入生效（logs 回显 INFO/WARNING）",
+        any("INFO start" in line for line in out.get("logs", []))
+        and any("WARNING warn-line" in line for line in out.get("logs", [])),
+        str(out.get("logs"))[:200],
+    )
+
+    # 语法错误 → 创建 422 且带行号
+    bad_syntax = {**body, "id": "api_ui_py_syntax", "sql_text": "x = 1\ny = (2\n"}
+    r = client.post("/api/ui-pipelines", json=bad_syntax)
+    check(
+        "语法错误 → 创建 422 且带行号",
+        r.status_code == 422 and "第" in r.text and "行" in r.text,
+        r.text[:200],
+    )
+
+    # 运行期异常 → run FAILED；错误里含裁剪后的脚本行号与原文（框架沿用
+    # 平台既有 traceback 落错误格式，可读摘要「第 N 行: 类型: 消息」已在内）
+    runtime_body = {**body, "id": "api_ui_py_runtime", "sql_text": "a = 1\nb = a / 0\n"}
+    r = client.post("/api/ui-pipelines", json=runtime_body)
+    check("运行期异常脚本创建 200（注册期语法通过）", r.status_code == 200, r.text[:200])
+    run_id = client.post("/api/pipelines/api_ui_py_runtime/run", json={}).json().get("run_id")
+    run = wait_status(client, run_id, {"succeeded", "failed"})
+    err = run.get("error") or ""
+    check(
+        "运行期异常 → run FAILED + 「第 2 行: ZeroDivisionError」",
+        run.get("status") == "failed" and "第 2 行" in err and "ZeroDivisionError" in err,
+        err[:200],
+    )
+    check(
+        "错误含裁剪后的脚本行原文（b = a / 0，而非框架内部代码行）",
+        "b = a / 0" in err,
+        err[:200],
+    )
+
+    # 测试端点：回显日志 + result
+    r = client.post(
+        "/api/ui-pipelines/python/test",
+        json={"script": "logger.info('t1')\nresult = {'ok': True}\n"},
+    )
+    body = r.json()
+    check(
+        "/python/test → ok:true + result + 回显日志",
+        r.status_code == 200 and body.get("ok") is True
+        and body.get("result") == {"ok": True}
+        and any("INFO t1" in line for line in body.get("logs", [])),
+        r.text[:200],
+    )
+
+    # 测试端点：运行期异常也 200 + ok:false
+    body = client.post(
+        "/api/ui-pipelines/python/test",
+        json={"script": "raise ValueError('boom')"},
+    ).json()
+    check(
+        "/python/test 运行期异常 → 200 + ok:false + 第 1 行",
+        body.get("ok") is False and "第 1 行" in (body.get("error") or "")
+        and "ValueError" in (body.get("error") or ""),
+        str(body.get("error"))[:200],
+    )
+
+    # 测试端点：变量渲染（var_overrides 生效，rendered_script 回显）
+    defs = [{"name": "who", "default": "world", "required": False, "description": ""}]
+    r = client.post(
+        "/api/ui-pipelines/python/test",
+        json={"script": "result = 'hi ${who}'\n", "param_defs": defs,
+              "var_overrides": {"who": "flowdeck"}},
+    )
+    body = r.json()
+    check(
+        "/python/test 变量渲染生效（result=hi flowdeck + rendered_script 回显）",
+        body.get("ok") is True and body.get("result") == "hi flowdeck"
+        and "hi flowdeck" in (body.get("rendered_script") or ""),
+        r.text[:200],
+    )
+
+    # 未设置 result：测试端点不算失败（result 为空）；正式运行落盘带 note 提示
+    body = client.post(
+        "/api/ui-pipelines/python/test", json={"script": "x = 1\n"}
+    ).json()
+    check(
+        "/python/test 未设置 result → ok:true + result 为空",
+        body.get("ok") is True and body.get("result") is None,
+        str(body)[:200],
+    )
+
+    noresult = {
+        "id": "api_ui_py_noresult",
+        "name": "无 result 脚本",
+        "task_type": "python",
+        "sql_text": "x = 1\n",
+        "datasource": "",
+        "cron": None,
+        "enabled": True,
+    }
+    r = client.post("/api/ui-pipelines", json=noresult)
+    check("无 result 脚本创建 200", r.status_code == 200, r.text[:200])
+    run_id = client.post("/api/pipelines/api_ui_py_noresult/run", json={}).json().get("run_id")
+    run = wait_status(client, run_id, {"succeeded", "failed"})
+    out = client.get(f"/api/runs/{run_id}/data/api_ui_py_noresult").json()
+    check(
+        "未设置 result → run 成功 + 落盘 note 提示（不算失败）",
+        run.get("status") == "succeeded"
+        and out.get("result") is None
+        and "result" in (out.get("note") or ""),
+        str(out)[:200],
+    )
+    client.delete("/api/ui-pipelines/api_ui_py_noresult")
+
+    # render python：syntax_ok + 脚本渲染
+    r = client.post(
+        "/api/ui-pipelines/render",
+        json={"task_type": "python", "sql_text": "result = '${data_date}'\n"},
+    )
+    body = r.json()
+    check(
+        "render python → syntax_ok=true + 脚本渲染",
+        r.status_code == 200 and body.get("syntax_ok") is True
+        and re.search(r"result = '\d{4}-\d{2}-\d{2}'", body.get("script", "")),
+        r.text[:200],
+    )
+
+    # 超时早退（直调执行器，避免等 10s 端点超时）
+    from flowdeck.tasks.python_executor import test_python_script
+
+    res = test_python_script("import time\ntime.sleep(3)\nresult = 1\n", {},
+                            "verify", None, timeout=0.5)
+    check(
+        "测试脚本超时 → ok:false 且立即返回（早退，未等满 3s）",
+        res.get("ok") is False and "未结束" in (res.get("error") or "")
+        and res.get("elapsed_ms", 9999) < 1500,
+        str({k: res.get(k) for k in ("ok", "elapsed_ms", "error")})[:200],
+    )
+
+    # python 停用后 backfill 守卫
+    client.put(
+        "/api/ui-pipelines/api_ui_py_live",
+        json={
+            "name": "Python 正式",
+            "task_type": "python",
+            "sql_text": script,
+            "datasource": "",
+            "cron": None,
+            "enabled": False,
+        },
+    )
+    r = client.post("/api/ui-pipelines/api_ui_py_live/backfill",
+                    json={"start_date": "2026-10-01", "end_date": "2026-10-01"})
+    check("禁用 Python 任务 backfill → 422", r.status_code == 422, r.text[:160])
+
+    client.delete("/api/ui-pipelines/api_ui_py_live")
+    client.delete("/api/ui-pipelines/api_ui_py_runtime")
+
+
+def test_ui_param_extract(client):
+    """/params/extract：按用声明（AST / ${var} 正则），只解析不执行。"""
+    print("== UI 任务：参数提取（AST 按用声明 + ${var} 正则） ==")
+
+    def extract(task_type, sql_text="", request=None, extra_texts=None):
+        return client.post(
+            "/api/ui-pipelines/params/extract",
+            json={"task_type": task_type, "sql_text": sql_text,
+                  "request": request, "extra_texts": extra_texts},
+        )
+
+    # python：直接下标必填 / get 选填+默认值 / 动态键 unresolved / 重新赋值
+    script = (
+        "a = params['city']\n"
+        "b = params.get('limit', 50)\n"
+        "c = params.get('mode')\n"
+        "d = params.get('ratio', 0.5)\n"
+        "e = params.get('flag', default=True)\n"
+        "f = params.get('tbl_' + suffix)\n"
+        "g = params['row']\n"
+    )
+    r = extract("python", sql_text=script)
+    body = r.json()
+    names = {p["name"]: p for p in body["params"]}
+    check("python 提取 200 且 6 个参数齐（动态键除外）",
+          r.status_code == 200 and set(names) == {"city", "limit", "mode", "ratio", "flag", "row"},
+          r.text[:300])
+    check("直接下标 → 必填（city/row）且带行号",
+          names["city"]["required"] is True and names["row"]["required"] is True
+          and names["city"]["line"] == 1,
+          str(names.get("city")))
+    check("get(字面量) → 选填+默认值（limit=50 / ratio=0.5 / flag=True）",
+          names["limit"]["required"] is False and names["limit"]["default"] == "50"
+          and names["ratio"]["default"] == "0.5" and names["flag"]["default"] == "True",
+          str(names.get("limit")))
+    check("get 无默认 → 选填无默认（mode）",
+          names["mode"]["required"] is False and names["mode"]["default"] == "",
+          str(names.get("mode")))
+    check("动态键 → unresolved 如实标注", len(body["unresolved"]) == 1, str(body["unresolved"]))
+    check("未重新赋值 → reassigned=false", body["reassigned"] is False)
+
+    r = extract("python", sql_text="params = {}\nparams['x']\n")
+    body = r.json()
+    check("重新赋值 → reassigned=true（结果不可信需人工核对）",
+          body["reassigned"] is True and [p["name"] for p in body["params"]] == ["x"],
+          str(body)[:200])
+
+    # 同名合并：下标必填语义优先，默认值取最后一次
+    r = extract("python", sql_text="a = params['x']\nb = params.get('x', 'dft')\n")
+    p = r.json()["params"][0]
+    check("同名参数合并：必填语义优先且保留默认值",
+          p["required"] is True and p["default"] == "dft", str(p))
+
+    # 语法错 → syntax_ok=false 而非 422
+    r = extract("python", sql_text="x = (1\n")
+    body = r.json()
+    check("python 语法错 → 200 + syntax_ok=false + 行号提示",
+          r.status_code == 200 and body["syntax_ok"] is False
+          and "第 1 行" in (body["syntax_error"] or ""), r.text[:200])
+
+    # sql：${var} 提取，内置变量不算
+    r = extract("sql", sql_text="SELECT * FROM t WHERE d='${data_date}' AND c='${city}'")
+    body = r.json()
+    check("sql 提取：内置 data_date 不算参数，city 建议必填无默认",
+          [p["name"] for p in body["params"]] == ["city"]
+          and body["params"][0]["required"] is True and body["params"][0]["default"] == ""
+          and body["params"][0]["line"] is None, r.text[:200])
+
+    # procedure：主体 + extra_texts 一起提
+    r = extract("procedure", sql_text="dbo.usp_x",
+                extra_texts=["${region}", "${region}", "${data_date}"])
+    body = r.json()
+    check("procedure 提取：extra_texts 参与且去重",
+          [p["name"] for p in body["params"]] == ["region"], r.text[:200])
+
+    # http：url + headers value + body.json
+    req = {
+        "version": 1, "method": "GET", "url": "https://e.api/${sku}",
+        "query": [], "headers": [{"key": "X-T", "value": "t-${token}", "enabled": True, "secret": False}],
+        "auth": {"type": "none"},
+        "body": {"mode": "json", "json": "{\"d\": \"${data_date}\"}", "form": [],
+                 "multipart": [], "text": "", "content_type": None},
+    }
+    r = extract("http", request=req)
+    body = r.json()
+    check("http 提取：url/header/body 三处 ${var}，内置除外",
+          [p["name"] for p in body["params"]] == ["sku", "token"], r.text[:200])
+
+    # 未知类型 → 422
+    check("未知任务类型 → 422", extract("shell").status_code == 422)
+
+    # 空主体 → 空建议
+    r = extract("python", sql_text="result = 1\n")
+    body = r.json()
+    check("无参数引用 → 空建议列表", body["params"] == [] and body["unresolved"] == [], r.text[:160])
+
+
 def test_ui_pipelines(client):
     print("== UI 任务：CRUD / 预览 / 校验 / 热注册 ==")
     from flowdeck.config import settings
@@ -1137,7 +2298,15 @@ def test_cleanup_full_wipe(client):
 
 def main() -> int:
     print(f"临时环境: {TMP}")
+    global _SERVER_RECEIVED
+    httpd, http_base, http_received = _start_verify_http_server()
+    _SERVER_RECEIVED = http_received
+    print(f"验证 HTTP 服务: {http_base}")
     try:
+        from flowdeck.tasks.http_executor import clear_token_cache
+
+        _install_verify_credentials(http_base)
+        clear_token_cache()
         app = flowdeck.get_app()
         with TestClient(app) as client:
             test_health(client)
@@ -1153,6 +2322,11 @@ def main() -> int:
             test_next_runs_and_stats(client)
             test_dashboard(client)
             test_notifications(client)
+            test_ui_credentials(client)
+            test_ui_param_defs(client)
+            test_ui_http_tasks(client, http_base)
+            test_ui_python_tasks(client)
+            test_ui_param_extract(client)
             test_ui_pipelines(client)
             test_schedule_exceptions(client)
             test_ui_pipeline_schedules(client)
@@ -1161,6 +2335,7 @@ def main() -> int:
             test_cleanup_full_wipe(client)
         test_subprocess()
     finally:
+        httpd.shutdown()
         _cleanup_static()
         # 释放日志 FileHandler 与全局 Engine 连接池
         # （否则 run 日志 / sqlite 句柄占用导致 Windows 下 rmtree 失败遗留 TMP）

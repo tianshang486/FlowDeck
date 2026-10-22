@@ -7,6 +7,9 @@
    ============================================================ */
 import { computed, reactive } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { NSelect } from 'naive-ui'
+import NumInput from '../NumInput.vue'
+import ToggleSwitch from '../notifications/ToggleSwitch.vue'
 
 interface PropSchema {
   type?: string
@@ -129,8 +132,8 @@ function validate(): string | null {
   return null
 }
 
-function toggleBoolean(field: FieldDef): void {
-  raw[field.key] = !(raw[field.key] === true)
+function setBoolean(field: FieldDef, value: boolean): void {
+  raw[field.key] = value
 }
 
 defineExpose({ getValues, validate })
@@ -146,46 +149,48 @@ defineExpose({ getValues, validate })
             <span class="pf__title">{{ field.title }}<span v-if="field.required" class="pf__star"> *</span></span>
             <span v-if="field.description" class="pf__desc">{{ field.description }}</span>
           </label>
-          <button
-            type="button"
-            class="pf-switch"
-            role="switch"
-            :aria-checked="raw[field.key] === true"
-            :class="{ 'pf-switch--on': raw[field.key] === true }"
-            @click="toggleBoolean(field)"
-          >
-            <span class="pf-switch__knob" />
-          </button>
+          <ToggleSwitch
+            :model-value="raw[field.key] === true"
+            @update:model-value="(v: boolean) => setBoolean(field, v)"
+          />
         </div>
       </template>
 
-      <!-- enum → 单选下拉 -->
+      <!-- enum → 单选下拉（NSelect，全局 naive 主题） -->
       <template v-else-if="field.kind === 'enum'">
         <label class="pf__label pf__label--block">
           <span class="pf__title">{{ field.title }}<span v-if="field.required" class="pf__star"> *</span></span>
           <span v-if="field.description" class="pf__desc">{{ field.description }}</span>
         </label>
-        <select class="fd-input fd-input--mono pf-input" v-model="raw[field.key]">
-          <option v-for="opt in field.options" :key="String(opt)" :value="String(opt)">
-            {{ opt }}
-          </option>
-        </select>
+        <NSelect
+          :value="String(raw[field.key] ?? '')"
+          :options="field.options.map((opt) => ({ label: String(opt), value: String(opt) }))"
+          @update:value="(v) => (raw[field.key] = String(v))"
+        />
       </template>
 
-      <!-- number / integer / string -->
+      <!-- number / integer → NInputNumber 桥接（内部仍存字符串） -->
+      <template v-else-if="field.kind === 'integer' || field.kind === 'number'">
+        <label class="pf__label pf__label--block">
+          <span class="pf__title">{{ field.title }}<span v-if="field.required" class="pf__star"> *</span></span>
+          <span v-if="field.description" class="pf__desc">{{ field.description }}</span>
+        </label>
+        <NumInput
+          :model-value="raw[field.key] === '' || raw[field.key] === undefined ? null : Number(raw[field.key])"
+          :min="field.minimum"
+          :max="field.maximum"
+          :step="field.kind === 'integer' ? 1 : undefined"
+          @update:model-value="(v) => (raw[field.key] = v === null ? '' : String(v))"
+        />
+      </template>
+
+      <!-- string -->
       <template v-else>
         <label class="pf__label pf__label--block">
           <span class="pf__title">{{ field.title }}<span v-if="field.required" class="pf__star"> *</span></span>
           <span v-if="field.description" class="pf__desc">{{ field.description }}</span>
         </label>
-        <input
-          class="fd-input fd-input--mono pf-input"
-          :type="field.kind === 'string' ? 'text' : 'number'"
-          :min="field.minimum"
-          :max="field.maximum"
-          :step="field.kind === 'integer' ? 1 : 'any'"
-          v-model="raw[field.key]"
-        />
+        <input class="fd-input fd-input--mono pf-input" type="text" v-model="raw[field.key]" />
       </template>
     </div>
 
@@ -238,46 +243,6 @@ defineExpose({ getValues, validate })
 /* 底子在 .fd-input + --mono（styles/shared.css） */
 .pf-input {
   width: 100%;
-}
-
-/* ---- switch 开关 ---- */
-.pf-switch {
-  position: relative;
-  flex: none;
-  width: 38px;
-  height: 20px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--border-strong);
-  background: var(--surface-3);
-  cursor: pointer;
-  transition:
-    background var(--transition-fast),
-    border-color var(--transition-fast),
-    box-shadow var(--transition-fast);
-}
-
-.pf-switch__knob {
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: var(--text-faint);
-  transition:
-    transform var(--transition-base),
-    background var(--transition-fast);
-}
-
-.pf-switch--on {
-  background: var(--accent-soft);
-  border-color: var(--accent-line);
-}
-
-.pf-switch--on .pf-switch__knob {
-  transform: translateX(18px);
-  background: var(--accent);
-  box-shadow: 0 0 8px rgba(245, 165, 36, 0.55);
 }
 
 .pf__empty {

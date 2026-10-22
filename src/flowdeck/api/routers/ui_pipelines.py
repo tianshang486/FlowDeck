@@ -1,21 +1,30 @@
-"""ui_pipelines 路由：界面定义 SQL/存储过程任务的增删改查、预览渲染、补数回填。
+"""ui_pipelines 路由：界面定义任务（sql/procedure/http/python）的增删改查、
+预览渲染、补数回填。
 
 任务定义存 DB（ui_pipelines 表），保存后立即注册/重建进调度器（免重启）；
 运行、暂停、历史等操作复用通用 /pipelines 路由（UI 任务与代码任务一视同仁）。
+HTTP 请求的试跑/渲染/凭证列表见 ``ui_task_tools`` 路由。
 """
 
 import json
 import logging
 from datetime import date, timedelta
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from flowdeck.config import settings
 from flowdeck.database import repository
 from flowdeck.orchestrator import orchestrator
 from flowdeck.pipeline.schedule import build_schedule_triggers
+from flowdeck.tasks.http_executor import (
+    HttpRequestSpec,
+    validate_request_spec,
+    validation_error_summary,
+)
+from flowdeck.tasks.paramdefs import parse_param_defs
+from flowdeck.tasks.python_executor import check_script
 from flowdeck.tasks.sql_executor import (
     MSSQL_INSTALL_HINT,
     PEP249_DRIVERS,
@@ -27,6 +36,8 @@ from flowdeck.tasks.sql_executor import (
     test_connection,
 )
 from flowdeck.tasks.ui_registry import (
+    SQL_TASK_TYPES,
+    TASK_TYPES,
     apply_ui_pipeline,
     parse_cron_lines,
     remove_ui_pipeline,
@@ -41,17 +52,28 @@ _ID_PATTERN = r"^[A-Za-z_][A-Za-z0-9_]*$"
 
 
 class UIPipelineInput(BaseModel):
-    """UI 任务定义（创建时需 id，更新时无需）。"""
+    """UI 任务定义（创建时需 id，更新时无需）。
+
+    ``sql_text`` 是「任务主体文本」：sql=T-SQL 脚本、procedure=存储过程名、
+    python=脚本源码、http 留空（http 的请求规格在 ``request`` 里）。
+    """
 
     id: Optional[str] = Field(default=None, pattern=_ID_PATTERN)
     name: str
     description: Optional[str] = None
     task_type: str = "sql"
-    """sql = 直接执行 T-SQL 脚本；procedure = 调用存储过程"""
+    """sql / procedure / http / python"""
     sql_text: str
     params: Optional[Dict[str, Any]] = None
     """存储过程参数（procedure 类型生效）；字符串值支持 ${data_date} 等时间变量"""
-    datasource: str
+    datasource: str = ""
+    """数据源名称（sql / procedure 使用；http / python 必须留空）"""
+    credential: Optional[str] = None
+    """API 凭证名称（http 且认证方式为 credential 时必填；不存密钥）"""
+    request: Optional[Dict[str, Any]] = None
+    """HTTP 请求规格（http 类型必填，见 tasks/http_executor.py 的 schema）"""
+    param_defs: Optional[List[Dict[str, Any]]] = None
+    """动态参数定义（四类任务共用）：[{name, default, required, description}]"""
     cron: Optional[str] = None
     """5 段式 cron，每行一个；空 = 无定时触发（纯手动）。兼容旧版；
     与 schedule 二选一，同时提供时以 schedule 为准并拒绝请求"""
@@ -64,51 +86,123 @@ class UIPipelineInput(BaseModel):
     enabled: bool = True
 
 
+def _fail(detail: str) -> None:
+    raise HTTPException(status_code=422, detail=detail)
+
+
+def _parse_request_input(data: UIPipelineInput) -> HttpRequestSpec:
+    """校验并解析请求规格（http 类型专用）；不合法转 422。"""
+    if not data.request:
+        _fail("HTTP 任务缺少请求配置（request）")
+    try:
+        return HttpRequestSpec.model_validate(data.request)
+    except ValidationError as exc:
+        _fail(f"请求配置无效（{validation_error_summary(exc)}）")
+
+
 def _validate_input(data: UIPipelineInput) -> None:
-    """创建/更新共用的业务校验（pydantic 已覆盖格式类校验）。"""
-    if data.task_type not in ("sql", "procedure"):
-        raise HTTPException(status_code=422, detail="任务类型必须是 sql 或 procedure")
+    """创建/更新共用的业务校验（pydantic 已覆盖格式类校验）。
 
-    if not data.sql_text.strip():
-        raise HTTPException(
-            status_code=422, detail="SQL 脚本 / 存储过程名不能为空"
-        )
+    类型矩阵：「禁止」的字段非空即 422（带中文原因），避免出现两套
+    自相矛盾的配置（如 HTTP 任务里再挂数据源）。
+    """
+    if data.task_type not in TASK_TYPES:
+        _fail(f"任务类型必须是 {' / '.join(TASK_TYPES)} 之一")
 
-    if data.datasource not in settings.datasources:
-        raise HTTPException(
-            status_code=422,
-            detail=(
+    if data.task_type in SQL_TASK_TYPES:
+        if not data.sql_text.strip():
+            _fail("SQL 脚本 / 存储过程名不能为空")
+        if data.datasource not in settings.datasources:
+            _fail(
                 f"数据源 `{data.datasource}` 未定义；"
                 "请在配置文件 datasources 段先配置连接串"
-            ),
-        )
+            )
+        if (data.credential or "").strip():
+            _fail("SQL / 存储过程任务不支持 API 凭证（credential 请留空）")
+        if data.request:
+            _fail("SQL / 存储过程任务不支持请求配置（request 请留空）")
+    elif data.task_type == "http":
+        if (data.datasource or "").strip():
+            _fail("HTTP 任务不使用数据源（datasource 请留空）")
+        if data.sql_text.strip():
+            _fail("HTTP 任务不使用脚本正文（sql_text 请留空）")
+        if data.params:
+            _fail("HTTP 任务的查询参数请在请求配置里填写（params 请留空）")
+
+        spec = _parse_request_input(data)
+        credential = (data.credential or "").strip() or None
+        if spec.auth.type == "credential":
+            if not credential:
+                _fail("认证方式为「使用凭证」时必须选择凭证")
+            if credential not in settings.api_credentials:
+                _fail(
+                    f"凭证 `{credential}` 未定义；"
+                    "请在配置文件 api_credentials 段先配置"
+                )
+        elif credential:
+            _fail("认证方式为「无认证」时请清空凭证（credential 请留空）")
+        try:
+            validate_request_spec(spec, credential)
+        except ValueError as exc:
+            _fail(str(exc))
+    else:  # python
+        if (data.datasource or "").strip():
+            _fail("Python 任务不使用数据源（datasource 请留空）")
+        if (data.credential or "").strip():
+            _fail("Python 任务不支持 API 凭证（credential 请留空）")
+        if data.request:
+            _fail("Python 任务不支持请求配置（request 请留空）")
+        if data.params:
+            _fail("Python 任务的参数请在参数定义里声明（params 请留空）")
+        try:
+            check_script(data.sql_text, data.id or "ui-task")
+        except ValueError as exc:
+            _fail(str(exc))
+
+    if data.param_defs is not None:
+        try:
+            parse_param_defs(json.dumps(data.param_defs, ensure_ascii=False))
+        except ValueError as exc:
+            _fail(str(exc))
 
     try:
         parse_cron_lines(data.cron)
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail=f"cron 表达式无效: {exc}") from exc
+        _fail(f"cron 表达式无效: {exc}")
 
     if data.schedule is not None and (data.cron or "").strip():
-        raise HTTPException(
-            status_code=422, detail="schedule 与 cron 只能填一种（schedule 优先）"
-        )
+        _fail("schedule 与 cron 只能填一种（schedule 优先）")
     if data.schedule is not None:
         try:
             build_schedule_triggers(data.schedule, base_id="validate")
         except ValueError as exc:
-            raise HTTPException(status_code=422, detail=f"调度配置无效: {exc}") from exc
+            _fail(f"调度配置无效: {exc}")
 
 
 def _row_to_fields(data: UIPipelineInput) -> Dict[str, Any]:
+    """输入 → DB 列（按类型归一化：非本类型字段一律清空，保持语义单源）。"""
+    task_type = data.task_type
+    request_json: Optional[str] = None
+    if task_type == "http" and data.request:
+        # 按 model 落库（补全默认值 / 丢掉未知键），存进去的即运行时读到的
+        request_json = HttpRequestSpec.model_validate(data.request).model_dump_json(
+            by_alias=True
+        )
+    credential = (data.credential or "").strip() or None
     return {
         "name": data.name.strip(),
         "description": data.description,
-        "task_type": data.task_type,
-        "sql_text": data.sql_text,
+        "task_type": task_type,
+        "sql_text": data.sql_text if task_type != "http" else "",
         "params_json": (
             json.dumps(data.params, ensure_ascii=False) if data.params else None
         ),
-        "datasource": data.datasource,
+        "datasource": data.datasource if task_type in SQL_TASK_TYPES else "",
+        "credential": credential if task_type == "http" else None,
+        "request_json": request_json,
+        "param_defs_json": (
+            json.dumps(data.param_defs, ensure_ascii=False) if data.param_defs else None
+        ),
         "cron": data.cron,
         "schedule_json": (
             json.dumps(data.schedule, ensure_ascii=False) if data.schedule else None
@@ -129,6 +223,9 @@ def _serialize_row(row) -> Dict[str, Any]:
         "sql_text": row.sql_text,
         "params": json.loads(row.params_json) if row.params_json else None,
         "datasource": row.datasource,
+        "credential": row.credential,
+        "request": json.loads(row.request_json) if row.request_json else None,
+        "param_defs": json.loads(row.param_defs_json) if row.param_defs_json else None,
         "cron": row.cron,
         "schedule": json.loads(row.schedule_json) if row.schedule_json else None,
         "timeout_seconds": row.timeout_seconds,
@@ -327,11 +424,18 @@ async def backfill_pipeline(pipeline_id: str, body: BackfillInput):
     - 每日执行时把 ``${data_date}`` 覆盖为该日期（其它变量取默认值）；
     - 各日期严格串行执行（避免同表并发写入冲突）；区间内某个日期失败
       不中断后续日期；
-    - 手动动作不受 UI 暂停影响（与「立即运行」一致）。
+    - 手动动作不受 UI 暂停影响（与「立即运行」一致）；
+    - 四类任务都可补数，但语义由任务自己决定：SQL/存储过程按日期重跑数据、
+      HTTP 会真的把该日期的请求再发一遍、Python 脚本按其内容产生副作用——
+      补数前请确认目标系统支持重复提交（页面同样有该警示）。
     """
     row = repository.get_ui_pipeline(pipeline_id)
     if row is None:
         raise HTTPException(status_code=404, detail=f"任务 {pipeline_id} 不存在")
+    if row.task_type not in TASK_TYPES:
+        raise HTTPException(
+            status_code=422, detail=f"任务类型 `{row.task_type}` 无效，无法补数"
+        )
     if not row.enabled:
         raise HTTPException(status_code=422, detail="任务已禁用，请先启用再补数")
 

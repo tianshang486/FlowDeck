@@ -2,14 +2,17 @@
 
 - 启动时 ``load_ui_pipelines()`` 从 DB 加载全部启用任务；
 - 界面增/改/删通过 ``apply_ui_pipeline`` / ``remove_ui_pipeline`` 实时生效；
-- 运行参数模型 ``UIPipelineParams``：手动运行 / 补数传入的 params 全部
-  作为时间变量覆盖（如 ``{"data_date": "2026-10-01"}``）。
+- 四类任务：``sql`` / ``procedure`` / ``http`` / ``python``，按 task_type 分派
+  到各自的执行器（``sql_executor`` / ``http_executor`` / ``python_executor``）；
+- 运行参数模型：任务声明了动态参数（``param_defs_json``）时按定义动态生成
+  （``paramdefs.build_param_model``），否则沿用 ``UIPipelineParams``——
+  手动运行 / 补数传入的 params 全部作为变量覆盖（如 ``data_date``）。
 """
 
 import asyncio
 import json
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from apscheduler.triggers.cron import CronTrigger
 from pydantic import BaseModel, ConfigDict
@@ -21,15 +24,39 @@ from flowdeck.pipeline.schedule import build_schedule_triggers
 from flowdeck.pipeline.pipeline import Pipeline
 from flowdeck.pipeline.task import task as task_decorator
 from flowdeck.logger import get_logger
+from flowdeck.tasks.http_executor import (
+    HttpRequestSpec,
+    HttpVerifyError,
+    execute_http_task,
+    get_credential,
+    parse_request_spec,
+    validate_request_spec,
+)
+from flowdeck.tasks.paramdefs import (
+    ParamDef,
+    build_param_model,
+    ensure_required,
+    legacy_params_to_defs,
+    param_defaults,
+    param_names,
+    parse_param_defs,
+)
+from flowdeck.tasks.python_executor import check_script, execute_python_task
 from flowdeck.tasks.sql_executor import execute_sql_task, resolve_conn_str
+from flowdeck.tasks.timevars import build_time_vars
 
 _logger = logging.getLogger(__name__)
 
+TASK_TYPES = ("sql", "procedure", "http", "python")
+
+SQL_TASK_TYPES = ("sql", "procedure")
+
 
 class UIPipelineParams(BaseModel):
-    """UI 任务的运行参数：全部作为时间变量覆盖传入。
+    """无自定义参数时的运行参数模型（历史行为保持不变）。
 
-    ``data_date`` 显式声明（补数最常用）；其余键经 extra=allow 透传。
+    ``data_date`` 显式声明（补数最常用）；其余键经 extra=allow 透传，
+    但只能覆盖内置时间变量（未声明名会被 ``build_time_vars`` 拒绝）。
     """
 
     model_config = ConfigDict(extra="allow")
@@ -52,36 +79,64 @@ def _parse_sp_params(params_json: Optional[str]) -> Dict[str, Any]:
     return parsed
 
 
-def build_ui_pipeline(row: models.UIPipeline) -> Pipeline:
-    """把 DB 行构建为可注册的 Pipeline 对象（不落调度器）。
+def resolve_param_defs(row: models.UIPipeline) -> List[ParamDef]:
+    """该任务的动态参数定义：优先 ``param_defs_json``，旧存储过程回落平铺参数。"""
+    defs = parse_param_defs(row.param_defs_json)
+    if defs:
+        return defs
+    if row.task_type == "procedure":
+        return legacy_params_to_defs(_parse_sp_params(row.params_json))
+    return defs
 
-    配置不合法（cron 表达式错误、数据源未定义等）时抛 ValueError，
-    由调用方决定报错方式（API → 422；启动加载 → 跳过并记日志）。
-    """
-    if row.task_type not in ("sql", "procedure"):
-        raise ValueError(f"任务类型 `{row.task_type}` 无效（应为 sql 或 procedure）")
 
-    raw = settings.datasources.get(row.datasource)
-    if not raw:
-        raise ValueError(
-            f"数据源 `{row.datasource}` 未在配置文件 datasources 段定义"
-        )
-    conn_str = resolve_conn_str(raw)  # 模板 DatasourceSpec → 最终连接串；str 原样
+def _extract_overrides(params: Optional[BaseModel]) -> Dict[str, str]:
+    """运行/补数传入的参数 → 变量覆盖表（值统一转字符串）。"""
+    if params is None:
+        return {}
+    return {
+        key: str(value)
+        for key, value in params.model_dump(exclude_none=True).items()
+    }
 
+
+def _resolve_values(
+    params: Optional[BaseModel],
+    defs: Sequence[ParamDef],
+    declared: Dict[str, str],
+    names: Sequence[str],
+) -> Dict[str, str]:
+    """本次运行的最终变量表（含必填校验），三类执行器共用。"""
+    values = build_time_vars(
+        _extract_overrides(params), declared=declared, declared_names=names
+    )
+    ensure_required(defs, values)
+    return values
+
+
+def _build_sql_run(
+    row: models.UIPipeline,
+    conn_str: str,
+    defs: Sequence[ParamDef],
+    declared: Dict[str, str],
+    names: Sequence[str],
+) -> Callable:
     task_type = row.task_type
     sql_text = row.sql_text
     sp_params = _parse_sp_params(row.params_json) if task_type == "procedure" else {}
 
     def _run(*, params: Optional[UIPipelineParams] = None):
-        # 手动运行/补数传入的 params 全部作为时间变量覆盖
-        overrides: Dict[str, str] = {}
-        if params is not None:
-            overrides = {
-                key: str(value)
-                for key, value in params.model_dump(exclude_none=True).items()
-            }
+        overrides = _extract_overrides(params)
+        _resolve_values(params, defs, declared, names)  # 必填校验（渲染前先拦）
 
-        result = execute_sql_task(conn_str, task_type, sql_text, sp_params, overrides or None)
+        result = execute_sql_task(
+            conn_str,
+            task_type,
+            sql_text,
+            sp_params,
+            overrides or None,
+            var_defaults=declared,
+            var_names=names,
+        )
 
         logger = get_logger()
         logger.info("rowcount: %s", result.get("rowcount"))
@@ -104,10 +159,100 @@ def build_ui_pipeline(row: models.UIPipeline) -> Pipeline:
                 )
         return result
 
-    _run.__name__ = row.id
-    _run.__doc__ = row.description or row.name
+    return _run
 
-    sql_task = task_decorator(_run)
+
+def _build_http_run(
+    spec: HttpRequestSpec,
+    credential_name: Optional[str],
+    defs: Sequence[ParamDef],
+    declared: Dict[str, str],
+    names: Sequence[str],
+) -> Callable:
+    def _run(*, params: Optional[UIPipelineParams] = None):
+        values = _resolve_values(params, defs, declared, names)
+        logger = get_logger()
+        try:
+            output = execute_http_task(spec, credential_name, values, names)
+        except HttpVerifyError as exc:
+            # 判定不通过：输出里含状态码/断言明细/响应摘录，先落日志再上抛
+            logger.warning(
+                "HTTP verify failed: %s",
+                json.dumps(exc.output, ensure_ascii=False, default=str),
+            )
+            raise ValueError(str(exc)) from exc
+
+        logger.info(
+            "HTTP %s %s -> %s (%d ms)",
+            output["request"]["method"],
+            output["request"]["url"],
+            output["status_code"],
+            output["elapsed_ms"],
+        )
+        return output
+
+    return _run
+
+
+def _build_python_run(
+    row: models.UIPipeline,
+    defs: Sequence[ParamDef],
+    declared: Dict[str, str],
+    names: Sequence[str],
+) -> Callable:
+    script = row.sql_text or ""
+
+    def _run(*, params: Optional[UIPipelineParams] = None):
+        values = _resolve_values(params, defs, declared, names)
+        return execute_python_task(script, values, row.id, names)
+
+    return _run
+
+
+def build_ui_pipeline(row: models.UIPipeline) -> Pipeline:
+    """把 DB 行构建为可注册的 Pipeline 对象（不落调度器）。
+
+    配置不合法（cron 表达式错误、数据源/凭证未定义、脚本语法错误等）时抛
+    ValueError，由调用方决定报错方式（API → 422；启动加载 → 跳过并记日志）。
+    """
+    if row.task_type not in TASK_TYPES:
+        raise ValueError(
+            f"任务类型 `{row.task_type}` 无效（应为 {' / '.join(TASK_TYPES)}）"
+        )
+
+    defs = resolve_param_defs(row)
+    declared = param_defaults(defs)
+    names = param_names(defs)
+
+    if row.task_type in SQL_TASK_TYPES:
+        raw = settings.datasources.get(row.datasource)
+        if not raw:
+            raise ValueError(
+                f"数据源 `{row.datasource}` 未在配置文件 datasources 段定义"
+            )
+        conn_str = resolve_conn_str(raw)  # 模板 DatasourceSpec → 连接串；str 原样
+        run_fn = _build_sql_run(row, conn_str, defs, declared, names)
+    elif row.task_type == "http":
+        spec = parse_request_spec(row.request_json)
+        if spec is None:
+            raise ValueError("HTTP 任务缺少请求配置（request_json）")
+        credential_name = row.credential or None
+        validate_request_spec(spec, credential_name)
+        if spec.auth.type == "credential":
+            get_credential(credential_name)  # 未定义 → 注册即报错
+        run_fn = _build_http_run(spec, credential_name, defs, declared, names)
+    else:  # python：注册期做一次语法预检（运行期渲染后再编译）
+        check_script(row.sql_text or "", row.id)
+        run_fn = _build_python_run(row, defs, declared, names)
+
+    run_fn.__name__ = row.id
+    run_fn.__doc__ = row.description or row.name
+
+    ui_task = task_decorator(
+        run_fn,
+        retries=row.retries or 0,
+        retry_delay=row.retry_delay or 0.0,
+    )
 
     # 调度配置：schedule_json（通用 cron/interval/date）优先，兼容旧版 cron 行
     if row.schedule_json:
@@ -123,14 +268,16 @@ def build_ui_pipeline(row: models.UIPipeline) -> Pipeline:
         schedule_config, row.id, name=(row.name or row.id)[:20]
     )
 
+    params_model = build_param_model(row.id, defs) if defs else UIPipelineParams
+
     return Pipeline(
         id=row.id,
         name=row.name,
         description=row.description or row.name,
-        tasks=[sql_task],
+        tasks=[ui_task],
         triggers=triggers,
         timeout_seconds=row.timeout_seconds if row.timeout_seconds and row.timeout_seconds > 0 else None,
-        params=UIPipelineParams,
+        params=params_model,
     )
 
 

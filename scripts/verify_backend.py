@@ -552,6 +552,215 @@ async def main():
     )
     check("8. sql 脚本文本渲染", sql_script == "DELETE t WHERE d='2026-10-05'", sql_script)
 
+    # ---- 8b) 声明式动态参数 + Python 脚本执行器 ----
+    from flowdeck.tasks.paramdefs import (
+        build_param_model,
+        ensure_required,
+        legacy_params_to_defs,
+        param_defaults,
+        param_names,
+        parse_param_defs,
+    )
+    from flowdeck.tasks.python_executor import (
+        check_script,
+        execute_python_task,
+        format_script_error,
+        test_python_script,
+    )
+
+    declared_defs = parse_param_defs(json.dumps([
+        {"name": "region", "default": "cn-east", "required": False, "description": "区域"},
+        {"name": "biz", "default": None, "required": True, "description": "必填"},
+    ]))
+    d_defaults, d_names = param_defaults(declared_defs), param_names(declared_defs)
+
+    # 三级取值优先级：运行传入 > 参数默认值 > 内置时间变量默认
+    merged = build_time_vars(
+        {"biz": "B1"}, now=vars_now, declared=d_defaults, declared_names=d_names
+    )
+    check(
+        "8b. 三级优先级：参数默认值兜底 region + 内置 data_date 仍在",
+        merged["region"] == "cn-east"
+        and merged["biz"] == "B1"
+        and merged["data_date"] == "2026-10-15",
+        str(merged),
+    )
+    merged2 = build_time_vars(
+        {"biz": "B1", "region": "cn-west"}, now=vars_now,
+        declared=d_defaults, declared_names=d_names,
+    )
+    check("8b. 运行传入覆盖参数默认值", merged2["region"] == "cn-west", str(merged2))
+    try:
+        build_time_vars(
+            {"biz": "B1", "nope": "x"}, now=vars_now,
+            declared=d_defaults, declared_names=d_names,
+        )
+        check("8b. 未声明 override 仍被拒", False, "未抛出")
+    except ValueError as exc:
+        check("8b. 未声明 override 仍被拒（列出可用名）", "nope" in str(exc), str(exc)[:120])
+    try:
+        ensure_required(declared_defs, {"region": "cn-east"})
+        check("8b. 必填参数缺位报错", False, "未抛出")
+    except ValueError as exc:
+        check("8b. 必填参数缺位报错（指明参数名）", "biz" in str(exc), str(exc)[:120])
+    ensure_required(declared_defs, {"region": "cn-east", "biz": "B1"})
+    check("8b. 必填参数齐备不报错", True)
+
+    # 嵌套默认值：默认值/传入值里的 ${引用} 递归展开（记忆化 + 引用链查环）
+    nested = build_time_vars(
+        now=vars_now, declared={"my_date": "${data_date}"}, declared_names=["my_date"]
+    )
+    check(
+        "8b. 嵌套默认值 ${data_date} 渲染为实际日期",
+        nested["my_date"] == "2026-10-15",
+        str(nested),
+    )
+    backfill = build_time_vars(
+        {"data_date": "2026-10-01"},
+        now=vars_now,
+        declared={"my_date": "${data_date}"},
+        declared_names=["my_date"],
+    )
+    check(
+        "8b. 嵌套默认值跟随补数覆盖 data_date",
+        backfill["my_date"] == "2026-10-01",
+        str(backfill),
+    )
+    fwd = build_time_vars(
+        now=vars_now,
+        declared={"a": "${data_date}", "b": "pre-${a}", "c": "${b}-x"},
+        declared_names=["a", "b", "c"],
+    )
+    rev = build_time_vars(
+        now=vars_now,
+        declared={"c": "${b}-x", "b": "pre-${a}", "a": "${data_date}"},
+        declared_names=["a", "b", "c"],
+    )
+    check(
+        "8b. 链式嵌套展开且与声明顺序无关",
+        fwd["c"] == rev["c"] == "pre-2026-10-15-x",
+        f"{fwd['c']} / {rev['c']}",
+    )
+    try:
+        build_time_vars(now=vars_now, declared={"p": "${nope}"})
+        check("8b. 嵌套引用未知名被拒", False, "未抛出")
+    except ValueError as exc:
+        check(
+            "8b. 嵌套引用未知名被拒（带来源链）",
+            "nope" in str(exc) and "p" in str(exc),
+            str(exc)[:120],
+        )
+    try:
+        build_time_vars(now=vars_now, declared={"x": "${y}", "y": "${x}"})
+        check("8b. 循环嵌套引用被拒", False, "未抛出")
+    except ValueError as exc:
+        check("8b. 循环嵌套引用被拒（报完整链路）", "->" in str(exc), str(exc)[:120])
+    try:
+        build_time_vars(now=vars_now, declared={"a": "${a}"})
+        check("8b. 自引用被拒", False, "未抛出")
+    except ValueError as exc:
+        check("8b. 自引用被拒", True, str(exc)[:120])
+    passed_in = build_time_vars(
+        {"my_date": "${data_date}"},
+        now=vars_now,
+        declared={"my_date": ""},
+        declared_names=["my_date"],
+    )
+    check(
+        "8b. 传入值里的嵌套引用同样展开（运行弹窗回传默认值场景）",
+        passed_in["my_date"] == "2026-10-15",
+        str(passed_in),
+    )
+
+    # defs 解析与旧平铺降级
+    check("8b. parse_param_defs 正常解析", [d.name for d in declared_defs] == ["region", "biz"])
+    for raw, label in [
+        ("{not json}", "非法 JSON"),
+        ('{"a": 1}', "非数组"),
+        ('[{"name": "a"}, {"name": "a"}]', "重复参数名"),
+        ('[{"name": "1bad"}]', "非法参数名"),
+        ('[{"name": "a", "defualt": "x"}]', "未知字段（拼错）"),
+    ]:
+        try:
+            parse_param_defs(raw)
+            check(f"8b. parse_param_defs 拒绝{label}", False, "未抛出")
+        except ValueError:
+            check(f"8b. parse_param_defs 拒绝{label}", True)
+
+    legacy_defs = legacy_params_to_defs({"p1": "v1", "数据日期": "v2"})
+    check(
+        "8b. 旧平铺参数降级为 defs（非法标识符跳过）",
+        [d.name for d in legacy_defs] == ["p1"] and legacy_defs[0].default == "v1",
+        str([(d.name, d.default) for d in legacy_defs]),
+    )
+
+    param_model = build_param_model("verify_param", declared_defs)
+    fields = set(getattr(param_model, "model_fields", None) or param_model.__fields__)
+    check(
+        "8b. build_param_model 生成运行参数模型（自定义参数 + data_date）",
+        {"region", "biz", "data_date"} <= fields,
+        str(sorted(fields)),
+    )
+
+    # Python 脚本：语法预检 / 行号映射 / 执行契约
+    try:
+        check_script("x = 1\ny = (2\n", "verify")
+        check("8b. check_script 语法错抛 ValueError", False, "未抛出")
+    except ValueError as exc:
+        check(
+            "8b. check_script 语法错含行号与原文",
+            "第 2 行" in str(exc) and "y = (2" in str(exc),
+            str(exc)[:160],
+        )
+    try:
+        check_script("   ", "verify")
+        check("8b. check_script 空脚本抛 ValueError", False, "未抛出")
+    except ValueError:
+        check("8b. check_script 空脚本抛 ValueError", True)
+    check_script("x = 1\n", "verify")
+    check("8b. check_script 合法脚本不抛", True)
+
+    try:
+        exec(compile("a = 1\nb = a / 0\n", "<ui-task:verify>", "exec"), {})
+    except Exception as exc:
+        msg = format_script_error(exc, "a = 1\nb = a / 0\n", "verify")
+        check(
+            "8b. format_script_error 映射回脚本行号（第 2 行 + 原文）",
+            "第 2 行" in msg and "ZeroDivisionError" in msg and "b = a / 0" in msg,
+            msg[:160],
+        )
+
+    py_out = execute_python_task(
+        "logger.info('hi ${who}')\nresult = {'n': 2, 'who': '${who}'}\n",
+        {"who": "flowdeck"},
+        "verify",
+    )
+    check(
+        "8b. execute_python_task：params 注入 + result 落盘",
+        py_out["result"] == {"n": 2, "who": "flowdeck"}
+        and any("INFO hi flowdeck" in line for line in py_out["logs"]),
+        str(py_out)[:200],
+    )
+    no_result = execute_python_task("x = 1\n", {}, "verify")
+    check(
+        "8b. 未设置 result → 不算失败，落 note 提示",
+        no_result["result"] is None and "result" in no_result.get("note", ""),
+        str(no_result)[:160],
+    )
+    failed = test_python_script("raise ValueError('boom')\n", {}, "verify")
+    check(
+        "8b. test_python_script 运行期异常 → ok:false + 第 1 行 + 类型",
+        failed["ok"] is False
+        and "第 1 行" in failed["error"] and "ValueError" in failed["error"],
+        str(failed["error"])[:160],
+    )
+    timed = test_python_script("import time\ntime.sleep(3)\nresult = 1\n", {}, "verify", None, 0.5)
+    check(
+        "8b. test_python_script 超时 → ok:false 且早退（<1.5s）",
+        timed["ok"] is False and "未结束" in timed["error"] and timed["elapsed_ms"] < 1500,
+        str({k: timed.get(k) for k in ("ok", "elapsed_ms", "error")})[:160],
+    )
+
     # ---- 9) UI 任务：CRUD + 动态注册/注销 + 启动加载 ----
     from flowdeck.config import settings
     from flowdeck.tasks.ui_registry import (

@@ -85,11 +85,19 @@ def _migrate_schema(engine) -> None:
 
     if "ui_pipelines" in tables:
         columns = {col["name"] for col in inspector.get_columns("ui_pipelines")}
-        if "schedule_json" not in columns:
+        pending = [
+            ("schedule_json", "TEXT"),
+            ("credential", "VARCHAR"),
+            ("request_json", "TEXT"),
+            ("param_defs_json", "TEXT"),
+        ]
+        missing = [(name, ddl) for name, ddl in pending if name not in columns]
+        if missing:
             with engine.begin() as conn:
-                conn.execute(
-                    text("ALTER TABLE ui_pipelines ADD COLUMN schedule_json TEXT")
-                )
+                for name, ddl in missing:
+                    conn.execute(
+                        text(f"ALTER TABLE ui_pipelines ADD COLUMN {name} {ddl}")
+                    )
 
 
 # ---------------------------------------------------------------------------
@@ -695,7 +703,7 @@ def get_auth_config() -> Optional[Dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
-# UIPipelines（界面定义的 SQL/存储过程任务）
+# UIPipelines（界面定义的 sql/procedure/http/python 任务）
 # ---------------------------------------------------------------------------
 
 _UI_PIPELINE_FIELDS = (
@@ -705,6 +713,9 @@ _UI_PIPELINE_FIELDS = (
     "sql_text",
     "params_json",
     "datasource",
+    "credential",
+    "request_json",
+    "param_defs_json",
     "cron",
     "schedule_json",
     "timeout_seconds",
