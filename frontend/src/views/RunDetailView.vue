@@ -284,7 +284,13 @@ async function stopRun(): Promise<void> {
               </span>
             </div>
             <div class="head__actions">
-              <Btn v-if="isLive" size="sm" variant="danger" :loading="killing" @click="stopRun">
+              <Btn
+                v-if="run?.status === 'running'"
+                size="sm"
+                variant="danger"
+                :loading="killing"
+                @click="stopRun"
+              >
                 {{ t('run.stop') }}
               </Btn>
               <Btn v-if="canResume" size="sm" :loading="rerunBusy" @click="openRerunModal('resume')">

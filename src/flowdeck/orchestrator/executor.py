@@ -231,17 +231,33 @@ async def _run_all_tasks(
                 )
                 raise
             except asyncio.TimeoutError:
-                # 任务级超时：按普通失败处理（可重试），错误消息明确标注
-                error = (
-                    f"task `{task.id}` timed out after {task.timeout_seconds}s"
-                )
-                logger.error("Task %s timed out after %ss", task.id, task.timeout_seconds)
+                # 任务级超时（wait_for 抛出）按「超时失败」处理（可重试）；
+                # 任务未配置 timeout_seconds 时，这里是任务内部抛出的原生
+                # TimeoutError（3.11+ 中 socket.timeout 即其别名），须按普通
+                # 异常处理，避免误标超时并保留真实 traceback。
+                timed_out = bool(task.timeout_seconds and task.timeout_seconds > 0)
+                if timed_out:
+                    error = (
+                        f"task `{task.id}` timed out after {task.timeout_seconds}s"
+                    )
+                    logger.error("Task %s timed out after %ss", task.id, task.timeout_seconds)
+                else:
+                    error = traceback.format_exc()
+                    logger.error(
+                        "Task %s failed after %d attempt(s)",
+                        task.id,
+                        attempt,
+                        exc_info=True,
+                    )
                 if attempt >= total_attempts:
                     _finish_task_run(task_run.id, task_start, PipelineRunStatus.FAILED, error=error)
-                    raise _TaskFailure(error) from None
+                    if timed_out:
+                        raise _TaskFailure(error) from None
+                    raise _TaskFailure(error)
                 logger.warning(
-                    "Task %s timed out (attempt %d/%d), retrying in %ss",
+                    "Task %s %s (attempt %d/%d), retrying in %ss",
                     task.id,
+                    "timed out" if timed_out else "failed",
                     attempt,
                     total_attempts,
                     task.retry_delay,
@@ -478,10 +494,10 @@ async def run(
         except asyncio.CancelledError:
             # 用户 kill：落终态（error 注明），后续可用断点续跑恢复；
             # 非 kill 的取消（如进程退出）不落终态，交给启动时崩溃恢复
-            killed = pipeline_run.id in _killed_run_ids
-            _killed_run_ids.discard(pipeline_run.id)
-            logger.warning("Pipeline run %d cancelled by user (kill)", pipeline_run.id)
-            if killed:
+            if pipeline_run.id in _killed_run_ids:
+                logger.warning(
+                    "Pipeline run %d cancelled by user (kill)", pipeline_run.id
+                )
                 return _finish_run(
                     pipeline_run,
                     PipelineRunStatus.FAILED,
@@ -490,6 +506,11 @@ async def run(
                     trigger,
                     error="run cancelled by user (kill)",
                 )
+            logger.warning(
+                "Pipeline run %d cancelled without kill request"
+                " (treated as process interruption)",
+                pipeline_run.id,
+            )
             raise
 
         return _finish_run(
@@ -514,6 +535,9 @@ async def run(
             # 关闭本次 run 的全部 logger（pipeline 级 + 各 task 级）的文件句柄
             close_run_loggers(pipeline_run.id)
             _active_runs.pop(pipeline_run.id, None)
+            # 无论以何种方式结束（含任务代码吞掉 CancelledError 的边缘场景）
+            # 都清理 kill 标记，避免残留条目影响诊断
+            _killed_run_ids.discard(pipeline_run.id)
         if run_token is not None:
             run_context.reset(run_token)
         if pipeline_token is not None:

@@ -1,4 +1,4 @@
-﻿"""通知引擎：规则来源 DB、事件匹配与异步投递、missed 巡检。
+"""通知引擎：规则来源 DB、事件匹配与异步投递、missed 巡检。
 
 emit 全部 fire-and-forget：内部 spawn asyncio task，任何失败只记 warning，
 绝不影响主流程。

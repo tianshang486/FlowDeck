@@ -348,10 +348,11 @@ async def concurrent_task():
     return {"ok": True}
 
 
-# 注：APP_SOURCE 在 TotalScheduled venv 的已安装 whl（0.2.0）上运行，
-# 该版 register_pipeline 无 concurrency 参数、默认即并行——
-# 新版并发策略的验证走 verify_runtime.py（工作区代码）
-register_pipeline(id="e2e_concurrent", tasks=[concurrent_task])
+# T22 验证并发触发的 run 互不污染：显式 concurrency="parallel"
+#（新版默认策略为 skip；skip / cancel_previous 语义由 verify_runtime.py 覆盖）
+register_pipeline(
+    id="e2e_concurrent", tasks=[concurrent_task], concurrency="parallel"
+)
 
 
 @task
