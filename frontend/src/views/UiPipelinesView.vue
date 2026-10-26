@@ -187,6 +187,7 @@ function toInput(row: UiPipeline, enabled: boolean): UiPipelineInput {
     timeout_seconds: row.timeout_seconds,
     retries: row.retries,
     retry_delay: row.retry_delay,
+    concurrency: (row.concurrency as 'parallel' | 'skip' | 'cancel_previous') ?? 'skip',
     enabled,
   }
 }
@@ -254,6 +255,8 @@ interface TaskFormState {
   timeout: number | null
   retries: number | null
   retry_delay: number | null
+  /** 并发策略：parallel=允许并行；skip=上次未结束跳过本次（默认）；cancel_previous=取消旧运行 */
+  concurrency: 'parallel' | 'skip' | 'cancel_previous'
   enabled: boolean
 }
 
@@ -280,6 +283,7 @@ const emptyForm = (): TaskFormState => ({
   timeout: null,
   retries: 0,
   retry_delay: 0,
+  concurrency: 'skip',
   enabled: true,
 })
 
@@ -349,6 +353,7 @@ function openEdit(row: UiPipeline): void {
   form.timeout = row.timeout_seconds
   form.retries = row.retries
   form.retry_delay = row.retry_delay
+  form.concurrency = (row.concurrency as 'parallel' | 'skip' | 'cancel_previous') ?? 'skip'
   form.enabled = row.enabled
   formOpen.value = true
 }
@@ -463,6 +468,7 @@ async function submitForm(): Promise<void> {
       timeout_seconds: form.timeout && form.timeout > 0 ? form.timeout : null,
       retries: Math.max(0, Math.trunc(form.retries ?? 0)),
       retry_delay: Math.max(0, form.retry_delay ?? 0),
+      concurrency: form.concurrency,
       enabled: form.enabled,
     }
     if (editing.value) {

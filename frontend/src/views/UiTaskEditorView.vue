@@ -102,6 +102,7 @@ const meta = reactive<EditorMetaState>({
   timeout: null,
   retries: 0,
   retry_delay: 0,
+  concurrency: 'skip',
   enabled: true,
   paramDefs: [],
 })
@@ -207,6 +208,7 @@ function fillFromRow(row: UiPipeline): void {
   meta.timeout = row.timeout_seconds
   meta.retries = row.retries
   meta.retry_delay = row.retry_delay
+  meta.concurrency = (row.concurrency as 'parallel' | 'skip' | 'cancel_previous') ?? 'skip'
   meta.enabled = row.enabled
   meta.paramDefs = (row.param_defs ?? []).map((def) => ({
     name: def.name,
@@ -330,6 +332,7 @@ function buildInput(): UiPipelineInput {
     timeout_seconds: meta.timeout && meta.timeout > 0 ? meta.timeout : null,
     retries: Math.max(0, Math.trunc(meta.retries ?? 0)),
     retry_delay: Math.max(0, meta.retry_delay ?? 0),
+    concurrency: meta.concurrency,
     enabled: meta.enabled,
     param_defs: buildParamDefs(),
   }

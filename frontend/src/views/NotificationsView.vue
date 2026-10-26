@@ -1,8 +1,8 @@
 <script setup lang="ts">
 /* ============================================================
    NotificationsView：通知规则（路由 /notifications）
-   - 规则表格：事件 chips / 匹配流水线 / Webhook / 模板 / 启用开关 /
-     来源徽标（yaml 只读 / ui 可改删）
+   - 规则表格：事件 chips / 匹配流水线 / 投递目标（webhook 地址或邮件收件人）/
+     模板 / 启用开关
    - 新建/编辑 Modal + 删除确认 Modal，操作后 Toast + 刷新
    ============================================================ */
 import { computed, onMounted, reactive, ref } from 'vue'
@@ -11,6 +11,7 @@ import {
   createNotificationRule,
   deleteNotificationRule,
   getNotificationRules,
+  getSystemSettings,
   updateNotificationRule,
 } from '../api/client'
 import type { NotificationRule, NotificationRuleInput } from '../api/types'
@@ -27,6 +28,20 @@ import ToggleSwitch from '../components/notifications/ToggleSwitch.vue'
 const appStore = useAppStore()
 const toast = useToast()
 const { t } = useI18n()
+
+/* ---------------- SMTP 门控：email 渠道仅在设置页启用后可选 ---------------- */
+
+/** null = 未知（加载中）；true = SMTP 已启用；false = 未启用（email 选项禁用） */
+const smtpReady = ref<boolean | null>(null)
+
+async function loadSmtpState(): Promise<void> {
+  try {
+    const s = await getSystemSettings()
+    smtpReady.value = s.smtp.enabled && !!s.smtp.host
+  } catch {
+    smtpReady.value = null
+  }
+}
 
 /* ---------------- 事件 / 模板标签（label 走词表，tone 静态） ---------------- */
 
@@ -72,8 +87,6 @@ const rules = ref<NotificationRule[]>([])
 const loading = ref(true)
 const loadError = ref<string | null>(null)
 
-const isYaml = (rule: NotificationRule): boolean => rule.source === 'yaml' || rule.id === null
-
 async function load(): Promise<void> {
   loading.value = true
   loadError.value = null
@@ -89,14 +102,17 @@ async function load(): Promise<void> {
   }
 }
 
-onMounted(load)
+onMounted(() => {
+  void load()
+  void loadSmtpState()
+})
 
-/* ---------------- 启用开关（仅 ui 规则） ---------------- */
+/* ---------------- 启用开关 ---------------- */
 
 const togglingId = ref<number | null>(null)
 
 async function onToggle(rule: NotificationRule, value: boolean): Promise<void> {
-  if (isYaml(rule) || rule.id === null) return
+  if (rule.id === null) return
   togglingId.value = rule.id
   try {
     await updateNotificationRule(rule.id, toInput(rule, value))
@@ -117,6 +133,8 @@ function toInput(rule: NotificationRule, enabled: boolean): NotificationRuleInpu
     webhook_url: rule.webhook_url,
     template: rule.template,
     mentioned_list: rule.mentioned_list ?? [],
+    channel: rule.channel ?? 'webhook',
+    recipients: rule.recipients ?? [],
     enabled,
   }
 }
@@ -130,6 +148,8 @@ interface RuleFormState {
   webhook_url: string
   template: string
   mentioned_list: string[]
+  channel: 'webhook' | 'email'
+  recipients: string[]
   enabled: boolean
 }
 
@@ -144,6 +164,8 @@ const form = reactive<RuleFormState>({
   webhook_url: '',
   template: 'json',
   mentioned_list: [],
+  channel: 'webhook',
+  recipients: [],
   enabled: true,
 })
 
@@ -158,6 +180,19 @@ const mentionedInput = computed({
   },
 })
 
+/** 收件人输入框（逗号分隔的邮箱地址，仅 email 渠道展示） */
+const recipientsInput = computed({
+  get: () => form.recipients.join(', '),
+  set: (raw: string) => {
+    form.recipients = raw
+      .split(/[,，、;；\s]+/)
+      .map((item) => item.trim())
+      .filter(Boolean)
+  },
+})
+
+const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/
+
 function openCreate(): void {
   editing.value = null
   form.name = ''
@@ -166,12 +201,13 @@ function openCreate(): void {
   form.webhook_url = ''
   form.template = 'json'
   form.mentioned_list = []
+  form.channel = 'webhook'
+  form.recipients = []
   form.enabled = true
   formOpen.value = true
 }
 
 function openEdit(rule: NotificationRule): void {
-  if (isYaml(rule)) return
   editing.value = rule
   form.name = rule.name
   form.events = rule.events.slice()
@@ -179,6 +215,8 @@ function openEdit(rule: NotificationRule): void {
   form.webhook_url = rule.webhook_url
   form.template = rule.template
   form.mentioned_list = (rule.mentioned_list ?? []).slice()
+  form.channel = rule.channel ?? 'webhook'
+  form.recipients = (rule.recipients ?? []).slice()
   form.enabled = rule.enabled
   formOpen.value = true
 }
@@ -197,6 +235,12 @@ function toggleEvent(event: string): void {
 function validateForm(): string | null {
   if (!form.name.trim()) return t('notifications.nameRequired')
   if (form.events.length === 0) return t('notifications.eventsRequired')
+  if (form.channel === 'email') {
+    if (!form.recipients.length) return t('notifications.recipientsRequired')
+    const bad = form.recipients.find((r) => !EMAIL_RE.test(r))
+    if (bad) return t('notifications.recipientInvalid', { address: bad })
+    return null
+  }
   if (!form.webhook_url.trim()) return t('notifications.webhookRequired')
   if (!/^https?:\/\//i.test(form.webhook_url.trim())) {
     return t('notifications.webhookInvalid')
@@ -216,9 +260,11 @@ async function submitForm(): Promise<void> {
       name: form.name.trim(),
       events: form.events,
       pipeline_pattern: form.pipeline_pattern.trim(),
-      webhook_url: form.webhook_url.trim(),
+      webhook_url: form.channel === 'email' ? '' : form.webhook_url.trim(),
       template: form.template,
       mentioned_list: form.mentioned_list,
+      channel: form.channel,
+      recipients: form.channel === 'email' ? form.recipients : [],
       enabled: form.enabled,
     }
     if (editing.value && editing.value.id !== null) {
@@ -243,7 +289,6 @@ const deleteTarget = ref<NotificationRule | null>(null)
 const deleting = ref(false)
 
 function openDelete(rule: NotificationRule): void {
-  if (isYaml(rule)) return
   deleteTarget.value = rule
 }
 
@@ -307,7 +352,6 @@ async function confirmDelete(): Promise<void> {
               <th class="col-webhook">{{ t('notifications.colWebhook') }}</th>
               <th class="col-template">{{ t('notifications.colTemplate') }}</th>
               <th class="col-enabled">{{ t('notifications.colEnabled') }}</th>
-              <th class="col-source">{{ t('notifications.colSource') }}</th>
               <th class="col-actions">{{ t('notifications.colActions') }}</th>
             </tr>
           </thead>
@@ -338,7 +382,12 @@ async function confirmDelete(): Promise<void> {
                 <span v-else class="rule-dim">{{ t('common.all') }}</span>
               </td>
               <td class="col-webhook">
-                <span class="rule-webhook" :title="rule.webhook_url">
+                <template v-if="rule.channel === 'email'">
+                  <span class="rule-webhook rule-webhook--email" :title="(rule.recipients ?? []).join(', ')">
+                    ✉ {{ (rule.recipients ?? []).join(', ') }}
+                  </span>
+                </template>
+                <span v-else class="rule-webhook" :title="rule.webhook_url">
                   {{ rule.webhook_url }}
                 </span>
               </td>
@@ -351,25 +400,12 @@ async function confirmDelete(): Promise<void> {
               <td>
                 <ToggleSwitch
                   :model-value="rule.enabled"
-                  :disabled="isYaml(rule) || togglingId === rule.id"
+                  :disabled="togglingId === rule.id"
                   @update:model-value="(value: boolean) => onToggle(rule, value)"
                 />
               </td>
               <td>
-                <span class="source" :class="isYaml(rule) ? 'source--yaml' : 'source--ui'">
-                  {{ isYaml(rule) ? t('notifications.sourceYaml') : t('notifications.sourceUi') }}
-                </span>
-              </td>
-              <td>
-                <span
-                  v-if="isYaml(rule)"
-                  class="yaml-actions"
-                  :title="t('notifications.yamlReadonlyTip')"
-                >
-                  <Btn size="sm" disabled>{{ t('common.edit') }}</Btn>
-                  <Btn size="sm" disabled>{{ t('common.delete') }}</Btn>
-                </span>
-                <span v-else class="row-actions">
+                <span class="row-actions">
                   <Btn size="sm" @click="openEdit(rule)">{{ t('common.edit') }}</Btn>
                   <Btn size="sm" variant="danger" @click="openDelete(rule)">{{ t('common.delete') }}</Btn>
                 </span>
@@ -425,8 +461,37 @@ async function confirmDelete(): Promise<void> {
           <span class="form__hint">{{ t('notifications.patternHint') }}</span>
         </label>
 
-        <label class="form__field">
-          <span class="form__label">{{ t('notifications.colWebhook') }} <span class="form__star">*</span></span>
+        <div class="form__field">
+          <span class="form__label">{{ t('notifications.fieldChannel') }}</span>
+          <div class="channel-cards">
+            <button
+              type="button"
+              class="channel-card"
+              :class="{ 'channel-card--active': form.channel === 'webhook' }"
+              @click="form.channel = 'webhook'"
+            >
+              <span class="channel-card__name">{{ t('notifications.channelWebhook') }}</span>
+              <span class="channel-card__desc">{{ t('notifications.channelWebhookDesc') }}</span>
+            </button>
+            <button
+              type="button"
+              class="channel-card"
+              :class="{ 'channel-card--active': form.channel === 'email', 'channel-card--disabled': smtpReady === false }"
+              :disabled="smtpReady === false"
+              @click="form.channel = 'email'"
+            >
+              <span class="channel-card__name">
+                {{ t('notifications.channelEmail') }}
+                <span v-if="smtpReady === false" class="channel-card__badge">{{ t('notifications.channelEmailOff') }}</span>
+              </span>
+              <span class="channel-card__desc">{{ t('notifications.channelEmailDesc') }}</span>
+            </button>
+          </div>
+          <span v-if="smtpReady === false" class="form__hint">{{ t('notifications.channelEmailHint') }}</span>
+        </div>
+
+        <label v-if="form.channel === 'webhook'" class="form__field">
+          <span class="form__label">{{ t('notifications.fieldWebhookUrl') }} <span class="form__star">*</span></span>
           <input
             v-model="form.webhook_url"
             class="fd-input fd-input--mono form-input"
@@ -435,25 +500,38 @@ async function confirmDelete(): Promise<void> {
           />
         </label>
 
-        <label class="form__field">
-          <span class="form__label">{{ t('notifications.fieldTemplate') }}</span>
-          <select v-model="form.template" class="fd-input form-input">
-            <option value="json">{{ templateLabel('json') }}</option>
-            <option value="wecom_text">{{ templateLabel('wecom_text') }}</option>
-            <option value="wecom_markdown">{{ templateLabel('wecom_markdown') }}</option>
-          </select>
-        </label>
-
-        <label v-if="form.template !== 'json'" class="form__field">
-          <span class="form__label">{{ t('notifications.fieldMentioned') }}</span>
+        <label v-if="form.channel === 'email'" class="form__field">
+          <span class="form__label">{{ t('notifications.fieldRecipients') }} <span class="form__star">*</span></span>
           <input
-            v-model="mentionedInput"
+            v-model="recipientsInput"
             class="fd-input fd-input--mono form-input"
             type="text"
-            :placeholder="t('notifications.mentionedPlaceholder')"
+            :placeholder="t('notifications.recipientsPlaceholder')"
           />
-          <span class="form__hint">{{ t('notifications.mentionedHint') }}</span>
+          <span class="form__hint">{{ t('notifications.recipientsHint') }}</span>
         </label>
+
+        <template v-if="form.channel === 'webhook'">
+          <label class="form__field">
+            <span class="form__label">{{ t('notifications.fieldTemplate') }}</span>
+            <select v-model="form.template" class="fd-input form-input">
+              <option value="json">{{ templateLabel('json') }}</option>
+              <option value="wecom_text">{{ templateLabel('wecom_text') }}</option>
+              <option value="wecom_markdown">{{ templateLabel('wecom_markdown') }}</option>
+            </select>
+          </label>
+
+          <label v-if="form.template !== 'json'" class="form__field">
+            <span class="form__label">{{ t('notifications.fieldMentioned') }}</span>
+            <input
+              v-model="mentionedInput"
+              class="fd-input fd-input--mono form-input"
+              type="text"
+              :placeholder="t('notifications.mentionedPlaceholder')"
+            />
+            <span class="form__hint">{{ t('notifications.mentionedHint') }}</span>
+          </label>
+        </template>
 
         <div class="form__field form__field--row">
           <span class="form__label">{{ t('notifications.fieldEnabled') }}</span>
@@ -512,9 +590,6 @@ async function confirmDelete(): Promise<void> {
   width: 72px;
 }
 
-.col-source {
-  width: 86px;
-}
 
 .col-actions {
   width: 132px;
@@ -572,6 +647,65 @@ async function confirmDelete(): Promise<void> {
   text-overflow: ellipsis;
 }
 
+.rule-webhook--email {
+  color: var(--info);
+}
+
+/* 渠道选择卡片 */
+.channel-cards {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.channel-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  text-align: left;
+  transition:
+    border-color var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.channel-card--active {
+  border-color: var(--accent-line);
+  box-shadow: var(--shadow-glow);
+}
+
+.channel-card--disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.channel-card__name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.channel-card__badge {
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--text-faint);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  padding: 0 6px;
+}
+
+.channel-card__desc {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
 .rule-template {
   font-size: 12.5px;
   color: var(--text);
@@ -583,39 +717,6 @@ async function confirmDelete(): Promise<void> {
   font-size: 11.5px;
   color: var(--text-secondary);
   white-space: nowrap;
-}
-
-/* 来源徽标 */
-.source {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 9px;
-  border-radius: var(--radius-pill);
-  font-size: 11.5px;
-  line-height: 1.6;
-  white-space: nowrap;
-}
-
-.source--yaml {
-  color: var(--text-muted);
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-}
-
-.source--ui {
-  color: var(--accent);
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-line);
-}
-
-.row-actions,
-.yaml-actions {
-  display: inline-flex;
-  gap: 6px;
-}
-
-.yaml-actions {
-  cursor: not-allowed;
 }
 
 /* ---------- 表单 ---------- */

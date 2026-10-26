@@ -20,8 +20,13 @@ def register_pipeline(
     params: Optional[Type[BaseModel]] = None,
     triggers: Optional[List[Trigger]] = None,
     timeout_seconds: Optional[float] = None,
+    concurrency: str = "skip",
 ) -> Pipeline:
-    """与 plombery 签名一致（扩展了可选的 timeout_seconds）：构造 Pipeline 并注册到调度器（幂等）。"""
+    """与 plombery 签名一致（扩展 timeout_seconds / concurrency）：构造 Pipeline 并注册到调度器（幂等）。
+
+    concurrency：并发策略 parallel / skip（默认）/ cancel_previous，
+    同一 pipeline 已有运行中 run 时的处理方式。
+    """
     pipeline = Pipeline(
         id=id,
         tasks=tasks,
@@ -30,6 +35,7 @@ def register_pipeline(
         params=params,
         triggers=triggers or [],
         timeout_seconds=timeout_seconds,
+        concurrency=concurrency,
     )
 
     orchestrator.register_pipeline(pipeline)

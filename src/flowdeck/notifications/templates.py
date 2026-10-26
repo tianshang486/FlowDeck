@@ -111,3 +111,43 @@ def render_payload(
         "error": error,
         "detail": detail,
     }
+
+
+def render_email(
+    rule: NotificationRuleSchema, event: str, context: dict
+) -> tuple:
+    """渲染邮件渠道的 (subject, body)。
+
+    简版实现：纯文本正文，不使用 rule.template（wecom 模板是企微
+    webhook 专用格式）；内容取自与 webhook 相同的事件上下文。
+    """
+    pipeline_id = context.get("pipeline_id")
+    run_id = context.get("run_id")
+    status = context.get("status")
+    start_time = _fmt_time(context.get("start_time"))
+    duration = context.get("duration_seconds")
+    error_summary = _error_summary(context.get("error"), limit=1500)
+    detail = context.get("detail")
+    event_cn = EVENT_DESCRIPTIONS.get(event, event)
+
+    subject = f"[FlowDeck] {event_cn}：{pipeline_id or '-'}"
+    if run_id is not None:
+        subject += f" #{run_id}"
+
+    lines = [f"事件：{event_cn}"]
+    if pipeline_id is not None:
+        lines.append(f"Pipeline：{pipeline_id}")
+    if run_id is not None:
+        lines.append(f"Run：{run_id}")
+    if status is not None:
+        lines.append(f"状态：{status}")
+    if start_time is not None:
+        lines.append(f"开始时间：{start_time}")
+    if duration is not None:
+        lines.append(f"耗时：{duration} 秒")
+    if error_summary:
+        lines.append(f"错误：{error_summary}")
+    if detail:
+        lines.append(f"详情：{detail}")
+
+    return subject, "\n".join(lines)

@@ -185,6 +185,8 @@ export interface UiPipeline {
   timeout_seconds: number | null
   retries: number
   retry_delay: number
+  /** 并发策略：parallel / skip（默认）/ cancel_previous */
+  concurrency: string | null
   enabled: boolean
   updated_at: string
   registered: boolean
@@ -207,6 +209,7 @@ export interface UiPipelineInput {
   timeout_seconds?: number | null
   retries?: number
   retry_delay?: number
+  concurrency?: string | null
   enabled?: boolean
 }
 
@@ -469,7 +472,7 @@ export interface DashboardSummary {
 
 /* ---------------- Notifications ---------------- */
 
-/** 通知规则（source: "yaml" 只读，"ui" 可改删） */
+/** 通知规则（存 DB，即时生效；source 恒为 "ui"，仅为 API 兼容保留） */
 export interface NotificationRule {
   id: number | null
   name: string
@@ -478,6 +481,10 @@ export interface NotificationRule {
   webhook_url: string
   template: string
   mentioned_list: string[]
+  /** 投递渠道：webhook（默认）/ email（需设置页启用 SMTP） */
+  channel: 'webhook' | 'email'
+  /** email 渠道收件人列表 */
+  recipients: string[]
   enabled: boolean
   source: string
 }
@@ -490,6 +497,8 @@ export interface NotificationRuleInput {
   webhook_url: string
   template: string
   mentioned_list: string[]
+  channel?: 'webhook' | 'email'
+  recipients?: string[]
   enabled: boolean
 }
 
@@ -565,7 +574,31 @@ export interface SystemSettings {
   /** CORS 允许来源（保存后需重启生效） */
   allowed_origins: string[]
   auth: AuthSettingsInfo
+  /** SMTP 邮件配置状态（email 通知渠道的总开关，密码永不回显） */
+  smtp: SmtpSettingsInfo
   startup_config: StartupConfig
+}
+
+/** SMTP 配置摘要（GET /settings 返回） */
+export interface SmtpSettingsInfo {
+  enabled: boolean
+  host: string | null
+  port: number | null
+  security: 'ssl' | 'starttls' | 'none'
+  username: string | null
+  from_addr: string | null
+  has_password: boolean
+}
+
+/** PUT /settings 的 smtp 字段（password 不传 = 沿用已存密码） */
+export interface SmtpConfigUpdate {
+  enabled: boolean
+  host?: string
+  port?: number | null
+  security?: 'ssl' | 'starttls' | 'none'
+  username?: string
+  password?: string
+  from_addr?: string
 }
 
 /** PUT /api/system/settings 请求体（全部可选，None = 不修改） */
@@ -575,4 +608,5 @@ export interface SystemSettingsUpdate {
   expected_utc_offset?: string
   allowed_origins?: string[]
   auth?: { enabled: boolean; username?: string; password?: string }
+  smtp?: SmtpConfigUpdate
 }

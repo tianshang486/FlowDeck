@@ -20,6 +20,9 @@ class Task(BaseModel):
     # （固定间隔）；仅对普通异常生效，pipeline 超时取消（CancelledError）不重试。
     retries: int = Field(default=0, ge=0)
     retry_delay: float = Field(default=0.0, ge=0)
+    # FlowDeck 新增：任务级超时（秒）。None = 不限制（默认）；
+    # 超过时限任务按失败处理（可重试），与 pipeline 级总超时相互独立。
+    timeout_seconds: Optional[float] = Field(default=None, gt=0)
 
     @model_validator(mode="before")
     @classmethod
@@ -38,6 +41,7 @@ def task(
     name: Optional[str] = None,
     retries: int = 0,
     retry_delay: float = 0.0,
+    timeout_seconds: Optional[float] = None,
 ):
     """把函数包装为 FlowDeck 任务（兼容 plombery 的 ``@task`` 用法）。
 
@@ -49,6 +53,9 @@ def task(
     如 ``@task(retries=3, retry_delay=5)`` 表示失败后最多再试 3 次、
     每次间隔 5 秒；retries 默认 0（不重试），要重试自行配置；
     全部尝试仍失败才算任务失败。
+
+    ``timeout_seconds`` 配置任务级超时（秒），默认 None 不限制；
+    超时按任务失败处理（可重试）。
     """
 
     def _wrap(func: Union[Callable, functools.partial]) -> Task:
@@ -84,6 +91,7 @@ def task(
             description=description,
             retries=retries,
             retry_delay=retry_delay,
+            timeout_seconds=timeout_seconds,
         )
 
         return task_instance

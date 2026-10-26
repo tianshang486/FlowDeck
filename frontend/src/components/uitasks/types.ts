@@ -33,6 +33,8 @@ export interface EditorMetaState {
   timeout: number | null
   retries: number | null
   retry_delay: number | null
+  /** 并发策略：parallel=允许并行；skip=上次未结束跳过本次（默认）；cancel_previous=取消旧运行 */
+  concurrency: 'parallel' | 'skip' | 'cancel_previous'
   enabled: boolean
   paramDefs: ParamDef[]
 }

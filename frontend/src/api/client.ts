@@ -340,6 +340,13 @@ export function rerunRun(runId: number | string, options: { resume?: boolean } =
   })
 }
 
+/** 停止（kill）正在执行的 run：run 落 FAILED 终态，之后可重跑/断点续跑 */
+export function killRun(runId: number | string): Promise<{ run_id: number; killed: boolean }> {
+  return request(`/runs/${encodeURIComponent(String(runId))}/kill`, {
+    method: 'POST',
+  })
+}
+
 /** 解析 JSONL 文本（兼容空行/尾随换行/多行合并推送） */
 export function parseJsonl(text: string): LogLine[] {
   const lines: LogLine[] = []
@@ -613,6 +620,14 @@ export function updateSystemSettings(body: SystemSettingsUpdate): Promise<System
   return request<SystemSettings>('/system/settings', {
     method: 'PUT',
     body,
+  })
+}
+
+/** 发送 SMTP 测试邮件（使用设置页已保存的配置） */
+export function testSmtp(recipient: string): Promise<{ ok: boolean }> {
+  return request<{ ok: boolean }>('/system/smtp/test', {
+    method: 'POST',
+    body: { recipient },
   })
 }
 

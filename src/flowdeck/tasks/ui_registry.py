@@ -277,6 +277,7 @@ def build_ui_pipeline(row: models.UIPipeline) -> Pipeline:
         tasks=[ui_task],
         triggers=triggers,
         timeout_seconds=row.timeout_seconds if row.timeout_seconds and row.timeout_seconds > 0 else None,
+        concurrency=(row.concurrency or "skip"),
         params=params_model,
     )
 

@@ -348,6 +348,9 @@ async def concurrent_task():
     return {"ok": True}
 
 
+# 注：APP_SOURCE 在 TotalScheduled venv 的已安装 whl（0.2.0）上运行，
+# 该版 register_pipeline 无 concurrency 参数、默认即并行——
+# 新版并发策略的验证走 verify_runtime.py（工作区代码）
 register_pipeline(id="e2e_concurrent", tasks=[concurrent_task])
 
 
@@ -1146,20 +1149,6 @@ def t20_notify_crud(client):
         json={"name": "x", "events": ["failed"], "webhook_url": "http://127.0.0.1:9/x"},
     ).status_code == 404)
     check("T20 DELETE 未知规则 404", client.delete("/api/notifications/999999").status_code == 404)
-
-    # yaml 保护：测试进程直接向 DB 插入 source=yaml 行
-    from flowdeck.database import repository
-
-    yaml_row = repository.create_rule({
-        "name": "e2e-yaml-rule", "events": ["failed"], "pipeline_pattern": "",
-        "webhook_url": "http://127.0.0.1:9/x", "template": "json", "source": "yaml",
-    })
-    r_put = client.put(f"/api/notifications/{yaml_row.id}",
-                       json={"name": "x", "events": ["failed"], "webhook_url": "http://127.0.0.1:9/x"})
-    r_del = client.delete(f"/api/notifications/{yaml_row.id}")
-    check("T20 yaml 规则 PUT 400", r_put.status_code == 400, f"got {r_put.status_code}")
-    check("T20 yaml 规则 DELETE 400", r_del.status_code == 400, f"got {r_del.status_code}")
-    repository.delete_rule(yaml_row.id)
 
     r = client.delete(f"/api/notifications/{rule_id}")
     check("T20 DELETE ui 规则 200", r.status_code == 200 and r.json() == {"ok": True})

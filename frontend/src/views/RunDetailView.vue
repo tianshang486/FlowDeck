@@ -12,7 +12,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { getRun, getPipeline, rerunRun } from '../api/client'
+import { getRun, getPipeline, killRun, rerunRun } from '../api/client'
 import type { PipelineDetail, RunDetail } from '../api/types'
 import { useAppStore } from '../stores/app'
 import { useToast } from '../components/Toast'
@@ -211,6 +211,28 @@ async function confirmRerun(): Promise<void> {
     rerunBusy.value = false
   }
 }
+
+/* ---------------- 停止运行中 run（kill） ---------------- */
+
+const killing = ref(false)
+
+async function stopRun(): Promise<void> {
+  const current = run.value
+  if (!current) return
+  if (!window.confirm(t('run.stopConfirm', { id: current.id }))) return
+  killing.value = true
+  try {
+    await killRun(current.id)
+    toast.success(t('run.stopRequested', { id: current.id }))
+    // run 落终态需要片刻，稍等后刷新
+    await new Promise((resolve) => setTimeout(resolve, 600))
+    await loadRun()
+  } catch (error) {
+    toast.error((error as Error).message || t('run.stopFailed'))
+  } finally {
+    killing.value = false
+  }
+}
 </script>
 
 <template>
@@ -262,6 +284,9 @@ async function confirmRerun(): Promise<void> {
               </span>
             </div>
             <div class="head__actions">
+              <Btn v-if="isLive" size="sm" variant="danger" :loading="killing" @click="stopRun">
+                {{ t('run.stop') }}
+              </Btn>
               <Btn v-if="canResume" size="sm" :loading="rerunBusy" @click="openRerunModal('resume')">
                 {{ t('run.resume') }}
               </Btn>

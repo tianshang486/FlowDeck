@@ -162,3 +162,30 @@ def rerun_run(run_id: int, body: RerunInput):
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     return {"run_id": new_run.id, "resume_from": resume_from}
+
+
+@router.post("/{run_id}/kill")
+async def kill_run(run_id: int):
+    """停止正在执行的 run：向其协程投递 CancelledError。
+
+    - run 落 FAILED 终态（error 注明用户 kill），后续可走重跑/断点续跑；
+    - 取消在任务最近的 await 点生效，纯同步阻塞型任务会在执行完后才终止；
+    - run 必须处于 RUNNING 且在本进程执行队列中，否则 422。
+    """
+    run = repository.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"运行记录 {run_id} 不存在")
+
+    if run.status != PipelineRunStatus.RUNNING.value:
+        raise HTTPException(
+            status_code=422, detail="只有运行中（running）的运行才能停止"
+        )
+
+    if not orchestrator.cancel_run(run_id):
+        raise HTTPException(
+            status_code=422,
+            detail="该运行不在当前进程的执行队列中，无法停止"
+            "（可能为历史遗留状态，重启后会被崩溃恢复自动清理）",
+        )
+
+    return {"run_id": run_id, "killed": True}

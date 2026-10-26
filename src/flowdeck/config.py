@@ -19,8 +19,6 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 
-from flowdeck.notifications.rules import NotificationRuleSchema
-
 DEFAULT_CONFIG_FILE = "flowdeck.config.yaml"
 
 
@@ -179,7 +177,6 @@ class Settings(BaseSettings):
     expected_utc_offset: str = "+08:00"
     """调度时区防漂移：服务器实际 UTC 偏移与该值不符时，启动日志与 /api/health 显式告警。"""
     auth: Optional[AuthSettings] = None
-    notifications: List[NotificationRuleSchema] = []
     datasources: Dict[str, Union[str, DatasourceSpec]] = {}
     """数据源表（名称 → 模板 DatasourceSpec 或自定义连接串字符串），
     UI SQL/存储过程任务按名称引用。

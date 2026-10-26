@@ -4,6 +4,9 @@
 - ``__flowdeck_retention``：每日 01:00 清理超过 retention_days 的 runs 与文件产物；
 - ``__flowdeck_missed_patrol``：每小时（minute=10）巡检漏跑，
   由 notifications.engine.run_missed_patrol 实现。
+
+启动时执行崩溃恢复（recover_interrupted_runs）：把上次进程中断遗留的
+PENDING/RUNNING run 标记为 FAILED，供重跑/断点续跑。
 """
 
 import logging
@@ -25,7 +28,12 @@ from flowdeck.pipeline.trigger import Trigger
 from flowdeck.schemas import PipelineRunStatus
 from flowdeck.storage import cleanup_files_before, delete_run_artifacts
 
-from .executor import MANUAL_TRIGGER_ID, run
+from .executor import (
+    MANUAL_TRIGGER_ID,
+    cancel_run as _cancel_run,
+    recover_interrupted_runs,
+    run,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -295,11 +303,30 @@ class _Orchestrator:
         return fire_times
 
     # ------------------------------------------------------------------
+    # 运行管控：kill
+    # ------------------------------------------------------------------
+
+    def cancel_run(self, run_id: int) -> bool:
+        """请求停止正在执行的 run（委托 executor 的 kill 实现）。"""
+        return _cancel_run(run_id)
+
+    # ------------------------------------------------------------------
     # 生命周期
     # ------------------------------------------------------------------
 
     def start(self) -> None:
         repository.init_db()
+        try:
+            recovered = recover_interrupted_runs()
+            if recovered["runs"]:
+                _logger.warning(
+                    "Crash recovery: marked %d interrupted run(s) as failed "
+                    "(%d task run(s))",
+                    recovered["runs"],
+                    recovered["task_runs"],
+                )
+        except Exception:
+            _logger.error("Crash recovery failed", exc_info=True)
         self._check_timezone()
         self._register_system_jobs()
         self.scheduler.start()
@@ -346,3 +373,8 @@ def run_pipeline_now(
     return orchestrator.run_pipeline_now(
         pipeline, trigger, params, reason, source_run_id, resume_from
     )
+
+
+def cancel_run(run_id: int) -> bool:
+    """模块级便捷封装：请求停止正在执行的 run，委托给 orchestrator 单例。"""
+    return orchestrator.cancel_run(run_id)

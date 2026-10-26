@@ -151,7 +151,18 @@ if __name__ == "__main__":
 
 yaml 文件路径：环境变量 `FLOWDECK_CONFIG` 指定，默认 `./flowdeck.config.yaml`（相对启动目录）；文件不存在时静默使用默认值。
 
-> **嵌入已有项目的部署（如 TotalScheduled）可以不建此文件**：宿主应用把数据源注入 `settings.datasources`（如 sql_jobs.yaml 的 databases 段经 `inject_datasources()` 合并）后，数据源即单点维护在宿主配置里；系统设置类字段（保留天数/认证等）走设置页存数据库，yaml 只在需要声明 yaml 通知规则时才建。
+> **嵌入已有项目的部署（如 TotalScheduled）可以不建此文件**：宿主应用把数据源注入 `settings.datasources`（如 sql_jobs.yaml 的 databases 段经 `inject_datasources()` 合并）后，数据源即单点维护在宿主配置里；系统设置类字段（保留天数/认证等）走设置页存数据库，通知规则在通知规则页维护（存 DB）。
+
+**yaml 与 DB 的分工**（哪些配置放哪，不是「全部进 DB」）：
+
+| 配置项 | 载体 | 为什么 |
+|---|---|---|
+| `database_url` / `storage_dir` / `allowed_origins` | yaml / env | **启动引导**：连接数据库之前就要用到（鸡生蛋问题），DB 存不了 |
+| `datasources` / `api_credentials` | yaml / env（宿主项目可代码注入） | **密钥铁律**：连接串与密钥绝不入库——DB 里的任务/凭证只存名称（引用表，ADR-13） |
+| `retention_days` / `auth` / `smtp` / 时间显示 | yaml/env 给**初始默认值**，设置页（DB）**覆盖** | 运行期可在线改、重启保持；yaml 只决定第一次启动前的默认 |
+| 通知规则 | 仅 DB（通知规则页 / API，即时生效） | 0.3 起移除 yaml 双轨，规则单点维护在界面 |
+
+项目根**没有** `flowdeck.config.yaml` 时一切走默认值 + DB，完全合法（本项目当前即是此状态）。
 
 | 字段 | 默认值 | 说明 | 环境变量 |
 |---|---|---|---|
@@ -160,7 +171,7 @@ yaml 文件路径：环境变量 `FLOWDECK_CONFIG` 指定，默认 `./flowdeck.c
 | `storage_dir` | `.flowdeck` | 运行产物目录（日志 JSONL、任务输出 JSON） | `FLOWDECK_STORAGE_DIR` |
 | `retention_days` | `90` | 数据保留天数；每日 01:00 自动清理过期 runs 与文件产物；`0` 或负数 = 不清理 | `FLOWDECK_RETENTION_DAYS` |
 | `auth` | 不配置 | Basic Auth（见下）；不配置即不启用 | `FLOWDECK_AUTH`（JSON 对象） |
-| `notifications` | `[]` | yaml 声明的通知规则（UI 中只读，见第 8 节） | `FLOWDECK_NOTIFICATIONS`（JSON 数组） |
+
 | `datasources` | `{}` | 数据源连接串表（名称 → ODBC 连接串或 SQLAlchemy URL，见下方模板），任务配置页的 SQL/存储过程任务按名称引用；凭证只在配置文件维护，任务定义只存名称不落库 | 建议写 yaml |
 
 > 复杂字段（列表/对象）建议直接写 yaml，环境变量方式需传 JSON 文本，以 `config.py` 为准。
@@ -300,6 +311,7 @@ auth:
 ### 6.4 运行详情（路由 `/runs/{runId}`）
 
 - 头部：状态徽标、耗时、开始/结束时间、触发来源徽标（**scheduled=定时，api=手动**）、输入参数折叠块
+- **运行中显示「停止」按钮**：点击并确认后向正在执行的 run 投递取消（kill）——run 落 FAILED 终态（错误注明 `run cancelled by user (kill)`），任务级错误同步留痕，之后可正常走「重新运行 / 断点续跑」；取消在任务最近的 await 点生效，纯同步阻塞型任务会在执行完后才终止
 - 失败时显示醒目错误块，可展开完整 traceback
 - **任务进度列表**：每个任务的耗时与状态，点击展开该任务的**输出数据**（JSON 美化展示）
 - **日志终端**：先拉全量日志，运行中通过 WebSocket 实时追加新行，运行结束自动收尾；头部有错误/警告计数
@@ -310,9 +322,13 @@ auth:
 
 ![运行详情（成功）：任务输出 JSON 展开 + 日志终端](docs/images/usage-run-detail.png)
 
-失败运行：顶部错误块显示失败原因（下例为 pipeline 超时）：
+失败运行：顶部错误块显示失败原因。下例为 pipeline 超时被中断（可展开完整 traceback）：
 
 ![运行详情（失败）：错误块 + traceback](docs/images/usage-run-failed.png)
+
+下例为用户在运行中点击「停止」后的留痕（错误注明 kill、任务级错误、日志 WARNING）：
+
+![运行详情（失败）：停止后的错误块 + 任务留痕 + 日志 WARNING](docs/images/usage-run-stop.png)
 
 ### 6.5 运行统计（路由 `/pipelines/{id}/stats`）
 
@@ -343,7 +359,7 @@ auth:
   - **SQL 脚本 / 过程名**：多行文本框直接写，支持 `${变量}`（见下）
   - **参数**：仅存储过程类型——键填过程形参名（如 `@数据日期`），值支持 `${变量}`
   - **cron**：5 段式表达式，每行一个（多行 = 多个定时触发）；留空 = 纯手动
-  - **超时秒数 / 重试次数 / 重试间隔**：与代码任务的 `timeout_seconds` / `retries` / `retry_delay` 同语义，默认不超时、0 次重试
+  - **超时秒数 / 重试次数 / 重试间隔 / 并发策略**：与代码任务的 `timeout_seconds` / `retries` / `retry_delay` / `concurrency` 同语义——超时默认不限制、0 次重试；**并发策略三选一**：`跳过本次`（默认，上次尚未结束时放弃本次触发并留痕）/ `取消旧运行`（终止在跑的上次再执行本次）/ `允许并行`（互不等待）；HTTP / Python 全屏编辑页的「并发策略」与调度选项同区（共享同一组控件）
   - **启用开关**：关闭后任务从调度器移除（「已注册」变否），定义保留在库中，随时可再启用
 
 ![任务编辑表单：类型 / 数据源 / 脚本 / cron / 超时重试](docs/images/usage-ui-task-edit.png)
@@ -472,11 +488,21 @@ api_credentials:
 
 ### 6.8 通知规则（路由 `/notifications`）
 
-- 表格列：事件标签（失败/成功/超时/未按计划）、匹配流水线、Webhook、模板、**启用开关**、来源徽标、操作
-- **来源=yaml** 的规则带只读提示「来自 flowdeck.config.yaml，请在配置文件中修改」，UI 不可改删
+- 表格列：事件标签（失败/成功/超时/未按计划）、匹配流水线、**投递目标**（webhook 地址 / 邮件渠道显示 ✉ 收件人列表）、模板、**启用开关**、操作
 - 右上**新建规则**按钮；编辑/删除在每行操作列，删除有确认弹窗
 
-![通知规则：来源徽标 + 启用开关 + 模板](docs/images/usage-notifications.png)
+![通知规则：投递目标 + 启用开关 + 邮件渠道收件人展示](docs/images/usage-notifications.png)
+
+**投递渠道**（新建/编辑表单中以卡片二选一）：
+
+- **Webhook**（默认）：企微 / 飞书 / 钉钉等群机器人，填地址 + 选模板（通用 JSON / 企微文本 / 企微 Markdown），企微模板可配 @ 名单
+- **邮件**：发送到指定邮箱，填收件人列表（逗号分隔多个）。**总开关门控**：需先在「设置 → SMTP 邮件」配置并启用，未启用时邮件卡片置灰显示「未启用」徽标、无法选择，直接调 API 创建邮件规则也会被 422 拒绝并提示先去设置页
+
+![新建规则：渠道卡片（Webhook 高亮）](docs/images/usage-notification-modal-webhook.png)
+
+选中「邮件」后表单切换为收件人输入（Webhook 地址与企微模板区隐藏）：
+
+![新建规则：邮件渠道 + 收件人字段](docs/images/usage-notification-modal-email.png)
 
 ### 6.9 设置（路由 `/settings`）
 
@@ -485,6 +511,10 @@ api_credentials:
 - **外观模式**：两张大预览卡，点击切换**暗色控制室**（默认）/ **浅色工作日**（存浏览器）
 
 ![设置页：7 个分区的在线配置](docs/images/usage-settings.png)
+
+SMTP 邮件分区（邮件渠道总开关 + 测试邮件）：
+
+![设置页：SMTP 邮件分区](docs/images/usage-settings-smtp.png)
 
 浅色主题下的仪表盘（同一份数据、同一批令牌变量，仅主题覆写）：
 
@@ -498,6 +528,7 @@ api_credentials:
   - **删除 N 天前数据**：手输天数执行一次清理（DB 与文件同步删，不受保留策略开关影响）
   - **清空全部数据**：初始化用——删除全部运行记录、日志与任务输出（含未过期数据），二次确认后执行，不可恢复
 - **服务配置**：时区校验偏移 / CORS 允许来源 / Basic 认证在线修改（存数据库，优先级高于 yaml/env；CORS 例外需重启生效）+ 启动级只读配置展示（数据库路径 / 存储目录，仅展示不可改）
+- **SMTP 邮件**：邮件通知渠道的**总开关**——启用并保存后，「通知规则」页才能创建邮件渠道规则；字段：服务器地址 / 端口（留空按加密方式取默认）/ 加密方式（SSL 465 / STARTTLS 587 / 不加密）/ 登录账号（留空用发件人地址）/ 密码（**已保存时留空 = 不修改**，永不回显）/ 发件人地址；保存后可填收件人点**发送测试邮件**实测配置（失败就地显示服务端返回的中文错误）。QQ/163 邮箱需使用授权码作为密码
 - **运行时信息**：后端版本、健康状态、服务器时区、API 基址（来自 `/api/health`）
 - **关于 FlowDeck**：一句话定位与技术栈
 
@@ -523,6 +554,7 @@ api_credentials:
 | GET | `/api/runs/{run_id}` | 运行详情：task_runs、input_params、error |
 | GET | `/api/runs/{run_id}/logs` | 运行日志 JSONL（text/plain） |
 | GET | `/api/runs/{run_id}/data/{task_id}` | 单任务输出数据（JSON） |
+| POST | `/api/runs/{run_id}/kill` | 停止运行中的 run（投递取消）；run 落 FAILED（error 注明 kill），非 running 或不在执行队列返回 422 |
 | POST | `/api/runs/{run_id}/rerun` | 重跑；body `{"resume": true}` 断点续跑（仅失败 run）/ 缺省整条重跑，返回新 `run_id` |
 | GET / POST | `/api/ui-pipelines` | UI 任务列表 / 新建（存 DB + 热注册进调度器） |
 | GET | `/api/ui-pipelines/datasources` | 数据源列表（含驱动可用性标注，不含连接串） |
@@ -538,11 +570,12 @@ api_credentials:
 | GET | `/api/dashboard/summary` | 今日/近 7 天汇总、最近失败、未来 24h 计划 |
 | GET / POST | `/api/schedule-exceptions` | 停机日历列表 / 新建，body `{start_date, end_date, reason, scope, pipeline_ids}`；区间非法或 scope 校验失败返回 422 |
 | PUT / DELETE | `/api/schedule-exceptions/{id}` | 修改 / 删除停机记录（改完即时对下一次定时触发生效） |
-| GET / POST | `/api/notifications` | 通知规则列表 / 新建（UI 规则存 DB） |
-| PUT / DELETE | `/api/notifications/{id}` | 修改 / 删除（yaml 来源的规则返回 400） |
+| GET / POST | `/api/notifications` | 通知规则列表 / 新建（存 DB，即时生效） |
+| PUT / DELETE | `/api/notifications/{id}` | 修改 / 删除（不存在返回 404） |
 | GET | `/api/system/storage` | 存储占用（日志/数据/合计）、运行记录统计、当前保留策略 |
 | POST | `/api/system/cleanup` | 删除 N 天前数据；body `{days}`（>=1 按天数 / 0 全量清空 / 缺省按保留期），返回删除统计 |
-| GET / PUT | `/api/system/settings` | 读取 / 修改 `retention_days` 与 `display_tz`（均存 DB，立即生效、重启保持） |
+| GET / PUT | `/api/system/settings` | 读取 / 修改运行期设置（`retention_days` / `display_tz` / `expected_utc_offset` / `allowed_origins` / `auth` / `smtp`，均存 DB 立即生效；CORS 例外需重启）。smtp 字段：`{enabled, host, port, security, username, password, from_addr}`，密码不回显（空传 = 沿用已存） |
+| POST | `/api/system/smtp/test` | 发送 SMTP 测试邮件，body `{"recipient": "..."}`；未启用/配置不完整 422，发送失败 502（detail 含中文错误） |
 | WS | `/api/ws/logs/{run_id}` | 实时日志流（免认证） |
 
 curl 示例（Windows PowerShell 下请用 `curl.exe`，`curl` 是别名）：
@@ -577,7 +610,7 @@ setInterval(() => ws.send("ping"), 25000);
 
 ## 8. 通知配置实战
 
-通知规则两条来源：**yaml 声明**（`flowdeck.config.yaml` 的 `notifications:`，UI 只读）与 **UI 创建**（存数据库，可增删改）。两类规则同时生效、合并匹配。
+通知规则**只有一种来源**：Web UI 或 API 创建（存数据库，增删改即时生效、重启保持）。
 
 规则字段：
 
@@ -587,7 +620,9 @@ setInterval(() => ws.send("ping"), 25000);
 | `events` | 事件列表：`failed`（失败）/ `succeeded`（成功）/ `timeout`（超时）/ `missed`（漏跑） |
 | `pipeline_pattern` | pipeline id 的正则（fullmatch），空字符串 = 匹配全部 |
 | `webhook_url` | 接收端地址（POST JSON） |
-| `template` | `json`（通用）/ `wecom_text`（企微文本）/ `wecom_markdown`（企微 Markdown） |
+| `template` | `json`（通用）/ `wecom_text`（企微文本）/ `wecom_markdown`（企微 Markdown），仅 webhook 渠道使用 |
+| `channel` | 投递渠道：`webhook`（默认）/ `email`；**email 需先在设置页启用 SMTP**，否则规则无法创建/修改 |
+| `recipients` | email 渠道收件人列表（如 `["ops@x.com", "dev@x.com"]`），webhook 渠道忽略 |
 | `mentioned_list` | 可选，@ 成员名单（仅企微模板生效）：`["@all", "userid"]`，`@all` 全员；`wecom_text` 走 mentioned_list 参数、`wecom_markdown` 内联 `<@userid>` |
 | `enabled` | 启用开关 |
 
@@ -598,29 +633,20 @@ setInterval(() => ws.send("ping"), 25000);
 - `succeeded`：run 成功结束
 - `missed`：每小时巡检（第 10 分钟）发现过去 65 分钟窗口内「预期触发数 > 实际运行数」
 
-企业微信群机器人接入示例（webhook key 用你自己的，**不要把真实 key 提交进公开仓库**）：
-
-```yaml
-# flowdeck.config.yaml
-notifications:
-  - name: 失败告警
-    events: [failed, timeout, missed]
-    pipeline_pattern: ""        # 全部流水线；也可写 "demo_.*" 只匹配部分
-    webhook_url: https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<你的机器人key>
-    template: wecom_markdown
-
-  - name: 每日成功汇报
-    events: [succeeded]
-    pipeline_pattern: "demo_report"
-    webhook_url: https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<你的机器人key>
-    template: wecom_text
-```
+企业微信群机器人：在通知规则页新建规则，渠道选「Webhook」，模板选企微文本或 Markdown，地址填群机器人 webhook 地址。规则创建后即时生效、无需重启。
 
 说明：
 
 - 发送为 fire-and-forget：投递失败只记服务端 warning 日志，绝不影响任务执行
 - 企微消息体有长度限制，模板已将错误摘要截断为最后一行异常信息（约 200 字符），无需自行截断
-- yaml 规则修改后需重启服务生效；UI 规则即时生效
+
+### 邮件渠道（SMTP）
+
+1. **先启用 SMTP**：设置页「SMTP 邮件」分区填写服务器地址 / 端口 / 加密方式 / 密码（或授权码）/ 发件人地址，保存后用「发送测试邮件」实测
+2. **再建邮件规则**：通知规则页新建规则，渠道选「邮件」，填收件人列表（逗号分隔多个）；未启用 SMTP 时该渠道不可选、API 创建返回 422
+
+
+邮件格式：主题为 `[FlowDeck] <事件中文>：<pipeline 名> #<run 号>`，正文纯文本逐行列出事件 / Pipeline / Run / 状态 / 开始时间 / 耗时 / 错误摘要（与 webhook 相同的事件上下文）。发送失败只记 warning，不影响任务与其它规则投递。
 
 ## 9. 暂停与禁用的正确理解
 
@@ -675,7 +701,7 @@ uvicorn flowdeck:get_app --factory --host 127.0.0.1 --port 8655
 - 对外暴露建议：绑 127.0.0.1 + Nginx/Caddy 反向代理 + HTTPS；或直接绑内网地址并开启 Basic Auth
 - **Windows 服务化**：用 NSSM 把上面的 uvicorn 命令注册为服务（开机自启、崩溃拉起）；轻量替代是任务计划程序「登录时启动」一个启动脚本
 - **升级流程**：`git pull` → `uv pip install -e .`（依赖有变时）→ 重启服务。数据库无迁移框架，模型变更以 `create_all` 幂等建表，只加列不改列
-- **数据备份点**：`data/`（SQLite 库）、`.flowdeck/`（日志与输出）、`flowdeck.config.yaml`（配置与 yaml 通知规则）。冷备直接拷文件即可（SQLite 单文件；建议停服或低峰期拷贝）
+- **数据备份点**：`data/`（SQLite 库）、`.flowdeck/`（日志与输出）、`flowdeck.config.yaml`（数据源/凭证等启动配置，若存在）。冷备直接拷文件即可（SQLite 单文件；建议停服或低峰期拷贝）
 - 健康监控：`GET /api/health` 返回 `{"status": "ok", "version": "..."}`，可接入外部拨测
 
 ## 12. TotalScheduled 试点接入
@@ -713,7 +739,7 @@ uvicorn flowdeck:get_app --factory --host 127.0.0.1 --port 8655
 FlowDeck 自带 SPA fallback，正常不会出现。若你把 `static/` 拿到自建静态服务器托管，需配置「未命中文件回退 index.html」；`/api/...` 路径 404 属预期（API 前缀不参与 SPA 回退）。
 
 **通知没收到排查链路**
-按序检查：① 规则 `enabled` 是否开启、`events` 是否包含目标事件；② `pipeline_pattern` 是否 fullmatch 到 pipeline id（正则写错会整条跳过并记服务端日志）；③ 直接 curl 该 webhook_url POST 模板 payload，确认接收端可达；④ 看服务端日志有无 `Failed to send notification` / `Notification webhook ... returned HTTP ...` warning；⑤ yaml 规则改完是否忘了重启。
+按序检查：① 规则 `enabled` 是否开启、`events` 是否包含目标事件；② `pipeline_pattern` 是否 fullmatch 到 pipeline id（正则写错会整条跳过并记服务端日志）；③ 直接 curl 该 webhook_url POST 模板 payload，确认接收端可达；④ 看服务端日志有无 `Failed to send notification` / `Notification webhook ... returned HTTP ...` warning；⑤ 规则保存后即时生效，无需重启。
 
 **日志时区**
 FlowDeck 全链路本地时区：日志时间戳带 `+08:00` 偏移后缀，数据库存 naive 本地时间。导出数据做跨时区处理时请自行换算，不要按 UTC 解读。前端「设置 → 时间显示」可把界面展示切换为 UTC 或跟随浏览器（纯显示层，不改存储）。
@@ -725,7 +751,16 @@ FlowDeck 全链路本地时区：日志时间戳带 `+08:00` 偏移后缀，数�
 按序检查：① 该 run 的**触发来源**是否为「定时」——手动「立即运行」与补数（reason=api）按设计**不**被停机拦截；② 停机记录的状态列是否为**生效中**（未开始的区间不会拦截）；③ `scope=selected` 时是否勾上了这条流水线；④ 命中时的 run 状态应为**已跳过**且错误信息带 `downtime calendar: <原因>`（到运行详情页确认）；⑤ 是否是被更靠前的拦截级（触发器禁用 / 流水线暂停）先行跳过，此时错误信息不是停机原因。
 
 **run 卡在 running**
-进程被强杀/断电时来不及写终态，库里会遗留 running 记录（重启不会补写）。确认进程与日志后可忽略——统计口径按实际落库状态计算，遗留记录会随 retention 清理。
+0.2.x 起启动时崩溃恢复已自动处理：进程被强杀/断电遗留的 RUNNING/PENDING 记录，在**下次启动时**统一标记为 FAILED（错误注明「进程中断…可重跑/断点续跑」），随后可走常规重跑入口。若仍看到长期 running 的记录，确认服务重启过一次；确认无遗留价值也可等 retention 清理。
+
+**同一流水线上一次还没跑完，下一次触发没了**
+这是并发策略（默认 `跳过本次`）在生效：上次运行中时，本次触发被放弃并记为 SKIPPED（错误信息注明 `concurrency=skip: run #N ...`），防止重叠执行重复写库/重复调用。想改成「终止旧的再跑新的」选 `取消旧运行`，想恢复完全并行选 `允许并行`（任务编辑表单或代码 `Pipeline(concurrency=...)`）。
+
+**运行中的任务想中途停**
+运行详情页「停止」按钮或 `POST /api/runs/{id}/kill`：run 落 FAILED（错误注明 kill），之后可重跑/断点续跑。取消在任务最近的 await 点生效，纯同步阻塞型任务（如无 await 的普通函数）会执行完才终止。
+
+**邮件通知没收到排查链路**
+按序检查：① 设置页「SMTP 邮件」是否**已启用**且字段齐全（未启用时邮件规则根本无法创建，已建的也会被拒改）；② 设置页「发送测试邮件」能否送达（不能则按返回的中文错误修配置——QQ/163 用授权码不是登录密码、端口与加密方式要匹配：SSL 配 465、STARTTLS 配 587）；③ 规则 `channel` 是否为 email 且收件人拼写正确（规则列表投递目标列显示 ✉ 收件人）；④ 服务端日志有无 `Failed to send notification email` warning（发送为 fire-and-forget，失败不影响任务）。
 
 **依赖安装网络问题**
 项目 pyproject 已配置清华 PyPI 镜像（uv 默认走该源）。pip 用户手动加 `-i https://pypi.tuna.tsinghua.edu.cn/simple`（镜像地址以 pyproject.toml 的 `[[tool.uv.index]]` 为准）。

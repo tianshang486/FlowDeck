@@ -78,6 +78,22 @@ class AuthConfigInput(BaseModel):
     """不传或空串 = 沿用已存密码（首次启用必须提供）。后端永不回显。"""
 
 
+class SmtpConfigInput(BaseModel):
+    enabled: bool
+    host: Optional[str] = None
+    """启用时必填（SMTP 服务器地址）。"""
+    port: Optional[int] = None
+    """留空 = 按 security 取默认（ssl→465，其余→25）。"""
+    security: Optional[str] = None
+    """ssl（SMTP_SSL，465 常用）/ starttls（587 常用）/ none（仅内网调试）。"""
+    username: Optional[str] = None
+    """留空 = 使用 from_addr 作为登录账号。"""
+    password: Optional[str] = None
+    """不传或空串 = 沿用已存密码（首次启用必须提供）。后端永不回显。"""
+    from_addr: Optional[str] = None
+    """发件人地址；启用时必填。"""
+
+
 class SystemSettingsUpdate(BaseModel):
     retention_days: Optional[int] = None
     """数据保留天数；0 或负数 = 关闭自动清理。None = 不修改该项。"""
@@ -94,10 +110,15 @@ class SystemSettingsUpdate(BaseModel):
     auth: Optional[AuthConfigInput] = None
     """Basic 认证配置；即时生效。None = 不修改该项。"""
 
+    smtp: Optional[SmtpConfigInput] = None
+    """SMTP 邮件配置（email 通知渠道的总开关）；即时生效。None = 不修改该项。"""
+
 
 _DISPLAY_TZ_OPTIONS = {"server", "utc", "browser"}
 _OFFSET_RE = re.compile(r"^[+-]\d{2}:\d{2}$")
 _ORIGIN_RE = re.compile(r"^(https?://[A-Za-z0-9.\-*]+(:\d+)?|\*)$")
+_SECURITY_OPTIONS = {"ssl", "starttls", "none"}
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 def _validate_origins(raw: List[str]) -> List[str]:
@@ -150,6 +171,76 @@ def _save_auth_config(auth: AuthConfigInput) -> None:
     )
 
 
+def _save_smtp_config(smtp: SmtpConfigInput) -> None:
+    """校验并写入 SMTP 配置；关闭时保留已存密码便于再次启用。"""
+    host = (smtp.host or "").strip()
+    from_addr = (smtp.from_addr or "").strip()
+    security = (smtp.security or "ssl").strip().lower()
+    username = (smtp.username or "").strip()
+    password = (smtp.password or "").strip() or None
+    existing = repository.get_setting(repository.SETTING_SMTP_CONFIG)
+    try:
+        stored = json.loads(existing) if existing else {}
+    except (TypeError, ValueError):
+        stored = {}
+
+    if smtp.enabled:
+        if not host:
+            raise HTTPException(status_code=422, detail="启用 SMTP 必须填写服务器地址")
+        if not from_addr or not _EMAIL_RE.fullmatch(from_addr):
+            raise HTTPException(
+                status_code=422, detail="启用 SMTP 必须填写合法的发件人地址"
+            )
+        if security not in _SECURITY_OPTIONS:
+            raise HTTPException(
+                status_code=422, detail="security 只能是 ssl / starttls / none"
+            )
+        if smtp.port is not None and not (1 <= int(smtp.port) <= 65535):
+            raise HTTPException(status_code=422, detail="端口必须在 1-65535 之间")
+        if password is None:
+            if not stored.get("password"):
+                raise HTTPException(status_code=422, detail="启用 SMTP 必须设置密码")
+            password = str(stored["password"])
+    else:
+        password = password or stored.get("password")
+        security = security if security in _SECURITY_OPTIONS else "ssl"
+
+    repository.set_setting(
+        repository.SETTING_SMTP_CONFIG,
+        json.dumps(
+            {
+                "enabled": bool(smtp.enabled),
+                "host": host,
+                "port": int(smtp.port) if smtp.port else None,
+                "security": security,
+                "username": username,
+                "password": password or "",
+                "from_addr": from_addr,
+            },
+            ensure_ascii=False,
+        ),
+    )
+
+
+def _smtp_summary() -> dict:
+    """当前 SMTP 配置状态（密码永不回显）。"""
+    raw = repository.get_setting(repository.SETTING_SMTP_CONFIG)
+    try:
+        cfg = json.loads(raw) if raw else {}
+    except (TypeError, ValueError):
+        cfg = {}
+    cfg = cfg if isinstance(cfg, dict) else {}
+    return {
+        "enabled": bool(cfg.get("enabled")),
+        "host": cfg.get("host") or None,
+        "port": cfg.get("port") or None,
+        "security": cfg.get("security") or "ssl",
+        "username": cfg.get("username") or None,
+        "from_addr": cfg.get("from_addr") or None,
+        "has_password": bool(cfg.get("password")),
+    }
+
+
 def _mask_db_url(url: str) -> str:
     """连接串脱敏展示：隐藏 user:password 中的密码段。"""
     return re.sub(r"(//[A-Za-z0-9._\-]+:)[^@/]+(@)", r"\1***\2", url)
@@ -183,6 +274,7 @@ def get_system_settings():
         "expected_utc_offset": repository.get_expected_utc_offset(),
         "allowed_origins": repository.get_allowed_origins(),
         "auth": _auth_summary(),
+        "smtp": _smtp_summary(),
         "startup_config": {
             "database_url": _mask_db_url(settings.database_url),
             "storage_dir": settings.storage_dir,
@@ -221,4 +313,37 @@ def update_system_settings(body: SystemSettingsUpdate):
         )
     if body.auth is not None:
         _save_auth_config(body.auth)
+    if body.smtp is not None:
+        _save_smtp_config(body.smtp)
     return get_system_settings()
+
+
+class SmtpTestInput(BaseModel):
+    recipient: str
+    """测试邮件收件人地址。"""
+
+
+@router.post("/smtp/test")
+def test_smtp(body: SmtpTestInput):
+    """发送测试邮件（使用已保存的 SMTP 配置，未启用/未配置时报错）。"""
+    cfg = repository.get_smtp_config()
+    if cfg is None:
+        raise HTTPException(
+            status_code=422, detail="SMTP 未启用或配置不完整，请先在设置页保存"
+        )
+    recipient = (body.recipient or "").strip()
+    if not _EMAIL_RE.fullmatch(recipient):
+        raise HTTPException(status_code=422, detail="收件人地址格式不正确")
+
+    from flowdeck.notifications.email_sender import send_email_sync
+
+    try:
+        send_email_sync(
+            cfg,
+            [recipient],
+            "[FlowDeck] SMTP 测试邮件",
+            "这是一封 FlowDeck 设置页发出的测试邮件，收到即说明邮件渠道配置可用。",
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"发送失败：{exc}") from exc
+    return {"ok": True}

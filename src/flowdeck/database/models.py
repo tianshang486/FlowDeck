@@ -106,6 +106,10 @@ class NotificationRule(Base):
     template: Mapped[str] = mapped_column(String, default="json")
     mentioned_list: Mapped[str] = mapped_column(Text, default="")
     """@ 提醒的成员 userid 列表（JSON 数组字符串，如 ["ZhaiXiaoLong"]）"""
+    channel: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    """投递渠道：webhook（默认，NULL 视为 webhook）/ email（需设置页启用 SMTP）"""
+    recipients: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    """email 渠道的收件人列表（JSON 数组字符串）"""
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     source: Mapped[str] = mapped_column(String, default="ui")
     """规则来源：yaml（配置文件导入）/ ui（界面创建）"""
@@ -149,6 +153,9 @@ class UIPipeline(Base):
     """失败额外重试次数（默认 0 不重试）"""
     retry_delay: Mapped[float] = mapped_column(Float, default=0.0)
     """重试间隔（秒）"""
+    concurrency: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    """并发策略：parallel=允许并行；skip=上次未结束则跳过本次（NULL 视为默认
+    skip）；cancel_previous=取消在跑的旧 run 后执行"""
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     """禁用后不注册进调度器（界面改回启用即恢复）"""
     updated_at: Mapped[datetime] = mapped_column(

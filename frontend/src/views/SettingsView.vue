@@ -17,6 +17,7 @@ import {
   getHealth,
   getStorageStats,
   getSystemSettings,
+  testSmtp,
   updateSystemSettings,
 } from '../api/client'
 import type { HealthInfo, StartupConfig, StorageStats } from '../api/types'
@@ -325,10 +326,97 @@ async function saveAuth(): Promise<void> {
   }
 }
 
+/* ---------------- SMTP 邮件（email 通知渠道总开关） ---------------- */
+
+const smtpEnabled = ref(false)
+const smtpHost = ref('')
+const smtpPort = ref<string>('')
+const smtpSecurity = ref<'ssl' | 'starttls' | 'none'>('ssl')
+const smtpUsername = ref('')
+const smtpPassword = ref('')
+const smtpHasPassword = ref(false)
+const smtpFrom = ref('')
+const savingSmtp = ref(false)
+const testRecipient = ref('')
+const sendingTest = ref(false)
+
+async function loadSmtp(): Promise<void> {
+  try {
+    const s = await getSystemSettings()
+    smtpEnabled.value = s.smtp.enabled
+    smtpHost.value = s.smtp.host ?? ''
+    smtpPort.value = s.smtp.port != null ? String(s.smtp.port) : ''
+    smtpSecurity.value = s.smtp.security ?? 'ssl'
+    smtpUsername.value = s.smtp.username ?? ''
+    smtpHasPassword.value = s.smtp.has_password
+    smtpFrom.value = s.smtp.from_addr ?? ''
+  } catch {
+    /* 静默：SMTP 卡片非关键路径 */
+  }
+}
+
+async function saveSmtp(): Promise<void> {
+  if (smtpEnabled.value && !smtpHost.value.trim()) {
+    toast.error(t('settings.smtpHostRequired'))
+    return
+  }
+  if (smtpEnabled.value && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(smtpFrom.value.trim())) {
+    toast.error(t('settings.smtpFromInvalid'))
+    return
+  }
+  if (smtpEnabled.value && !smtpHasPassword.value && !smtpPassword.value) {
+    toast.error(t('settings.smtpPassRequired'))
+    return
+  }
+  savingSmtp.value = true
+  try {
+    const saved = await updateSystemSettings({
+      smtp: {
+        enabled: smtpEnabled.value,
+        host: smtpHost.value.trim(),
+        ...(smtpPort.value ? { port: Number(smtpPort.value) } : {}),
+        security: smtpSecurity.value,
+        username: smtpUsername.value.trim(),
+        from_addr: smtpFrom.value.trim(),
+        ...(smtpPassword.value ? { password: smtpPassword.value } : {}),
+      },
+    })
+    smtpEnabled.value = saved.smtp.enabled
+    smtpHost.value = saved.smtp.host ?? ''
+    smtpPort.value = saved.smtp.port != null ? String(saved.smtp.port) : ''
+    smtpSecurity.value = saved.smtp.security ?? 'ssl'
+    smtpHasPassword.value = saved.smtp.has_password
+    smtpFrom.value = saved.smtp.from_addr ?? ''
+    smtpPassword.value = ''
+    toast.success(t('settings.smtpSaved'))
+  } catch (error) {
+    toast.error((error as Error).message || t('common.operationFailed'))
+  } finally {
+    savingSmtp.value = false
+  }
+}
+
+async function sendTestEmail(): Promise<void> {
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(testRecipient.value.trim())) {
+    toast.error(t('settings.smtpTestRecipientInvalid'))
+    return
+  }
+  sendingTest.value = true
+  try {
+    await testSmtp(testRecipient.value.trim())
+    toast.success(t('settings.smtpTestSent'))
+  } catch (error) {
+    toast.error((error as Error).message || t('settings.smtpTestFailed'))
+  } finally {
+    sendingTest.value = false
+  }
+}
+
 onMounted(() => {
   void loadHealth()
   void loadData()
   void loadServiceConfig()
+  void loadSmtp()
   clockTimer = window.setInterval(() => {
     nowTick.value = Date.now()
   }, 1000)
@@ -702,6 +790,111 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
           <p v-if="authSource === 'yaml'" class="data-block__hint">
             {{ t('settings.authSourceYaml') }}
           </p>
+        </div>
+      </Card>
+    </section>
+
+    <section class="grid-1 grid-2--below">
+      <!-- ======== SMTP 邮件（email 通知渠道总开关） ======== -->
+      <Card
+        :title="t('settings.smtpTitle')"
+        :subtitle="t('settings.smtpDesc')"
+        padded
+      >
+        <div class="svc-block">
+          <div class="auth-toggle-row">
+            <ToggleSwitch v-model="smtpEnabled" />
+            <span class="auth-toggle-row__label">{{ t('settings.smtpEnable') }}</span>
+            <span
+              class="fd-tag"
+              :class="smtpEnabled ? 'fd-tag--success' : 'fd-tag--neutral'"
+            >
+              {{ smtpEnabled ? t('settings.smtpStateOn') : t('settings.smtpStateOff') }}
+            </span>
+          </div>
+
+          <template v-if="smtpEnabled">
+            <div class="smtp-grid">
+              <label class="smtp-field">
+                <span class="data-block__label">{{ t('settings.smtpHost') }}</span>
+                <input
+                  v-model="smtpHost"
+                  class="fd-input fd-input--surface auth-input smtp-input"
+                  type="text"
+                  placeholder="smtp.qq.com"
+                />
+              </label>
+              <label class="smtp-field">
+                <span class="data-block__label">{{ t('settings.smtpPort') }}</span>
+                <input
+                  v-model="smtpPort"
+                  class="fd-input fd-input--surface auth-input auth-input--sm"
+                  type="number"
+                  min="1"
+                  max="65535"
+                  :placeholder="smtpSecurity === 'ssl' ? '465' : smtpSecurity === 'starttls' ? '587' : '25'"
+                />
+              </label>
+              <label class="smtp-field">
+                <span class="data-block__label">{{ t('settings.smtpSecurity') }}</span>
+                <select v-model="smtpSecurity" class="fd-input fd-input--surface auth-input">
+                  <option value="ssl">{{ t('settings.smtpSecuritySsl') }}</option>
+                  <option value="starttls">{{ t('settings.smtpSecurityStarttls') }}</option>
+                  <option value="none">{{ t('settings.smtpSecurityNone') }}</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="smtp-grid">
+              <label class="smtp-field">
+                <span class="data-block__label">{{ t('settings.smtpUsername') }}</span>
+                <input
+                  v-model="smtpUsername"
+                  class="fd-input fd-input--surface auth-input smtp-input"
+                  type="text"
+                  :placeholder="t('settings.smtpUsernamePlaceholder')"
+                  autocomplete="off"
+                />
+              </label>
+              <label class="smtp-field">
+                <span class="data-block__label">{{ t('settings.smtpPassword') }}</span>
+                <input
+                  v-model="smtpPassword"
+                  class="fd-input fd-input--surface auth-input smtp-input"
+                  type="password"
+                  :placeholder="smtpHasPassword ? t('settings.smtpPasswordKeep') : t('settings.smtpPasswordPlaceholder')"
+                  autocomplete="new-password"
+                />
+              </label>
+              <label class="smtp-field">
+                <span class="data-block__label">{{ t('settings.smtpFrom') }}</span>
+                <input
+                  v-model="smtpFrom"
+                  class="fd-input fd-input--surface auth-input smtp-input"
+                  type="text"
+                  placeholder="me@example.com"
+                />
+              </label>
+            </div>
+          </template>
+
+          <div class="retention-row">
+            <Btn variant="primary" :loading="savingSmtp" @click="saveSmtp">
+              {{ t('common.save') }}
+            </Btn>
+            <template v-if="smtpEnabled">
+              <input
+                v-model="testRecipient"
+                class="fd-input fd-input--surface auth-input smtp-input"
+                type="text"
+                :placeholder="t('settings.smtpTestPlaceholder')"
+              />
+              <Btn variant="ghost" :loading="sendingTest" @click="sendTestEmail">
+                {{ t('settings.smtpTestBtn') }}
+              </Btn>
+            </template>
+          </div>
+          <p class="data-block__hint">{{ t('settings.smtpHint') }}</p>
         </div>
       </Card>
     </section>
@@ -1121,6 +1314,27 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
   padding: 7px 12px;
   color: var(--text-strong);
   font-size: 13px;
+}
+
+.auth-input--sm {
+  width: 110px;
+}
+
+/* SMTP 表单网格 */
+.smtp-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+}
+
+.smtp-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.smtp-input {
+  width: 100%;
 }
 
 /* ---------- 实时时钟（时间显示分区） ---------- */

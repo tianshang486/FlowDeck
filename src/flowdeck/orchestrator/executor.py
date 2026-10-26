@@ -15,7 +15,7 @@ import logging
 import traceback
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Dict, Optional, Set
 
 from pydantic import BaseModel
 
@@ -29,6 +29,11 @@ from flowdeck.storage import has_task_data, read_task_data, write_task_data
 MANUAL_TRIGGER_ID = "_manual"
 
 _logger = logging.getLogger(__name__)
+
+# 正在执行的 run：run_id -> asyncio.Task（kill API 用，进程内有效）
+_active_runs: Dict[int, asyncio.Task] = {}
+# 被 kill API 主动取消的 run id（区分「用户 kill」与「超时取消」两种 CancelledError）
+_killed_run_ids: Set[int] = set()
 
 
 class _TaskFailure(Exception):
@@ -161,6 +166,9 @@ async def _run_all_tasks(
     断点续跑（``resume_from`` 指定起始 task id）：其前的任务不执行、记为
     SKIPPED，输入数据从 ``source_run_id`` 原始 run 的输出文件复用；上游
     产物文件已被清理时整个 run 失败（宁可失败也不带错数据继续跑）。
+
+    任务级超时（``Task.timeout_seconds``，None 不限制）：单个任务超过时限
+    按失败处理，错误消息注明超时；与普通失败一样参与重试。
     """
     flowing_data = None
 
@@ -200,17 +208,46 @@ async def _run_all_tasks(
         total_attempts = task.retries + 1
         for attempt in range(1, total_attempts + 1):
             try:
-                result = await _execute_task(task, flowing_data, pipeline_params)
+                if task.timeout_seconds and task.timeout_seconds > 0:
+                    # 任务级超时：wait_for 超时后取消内部协程并抛 TimeoutError
+                    result = await asyncio.wait_for(
+                        _execute_task(task, flowing_data, pipeline_params),
+                        timeout=task.timeout_seconds,
+                    )
+                else:
+                    result = await _execute_task(task, flowing_data, pipeline_params)
                 break
             except asyncio.CancelledError:
-                # 超时取消：当前 task 标记为失败后继续向上抛出（不重试）
+                # 取消（用户 kill 或超时）：当前 task 标记为失败后继续向上抛出（不重试）
                 _finish_task_run(
                     task_run.id,
                     task_start,
                     PipelineRunStatus.FAILED,
-                    error="task cancelled: pipeline timed out",
+                    error=(
+                        "task cancelled by user (kill)"
+                        if pipeline_run.id in _killed_run_ids
+                        else "task cancelled: pipeline timed out"
+                    ),
                 )
                 raise
+            except asyncio.TimeoutError:
+                # 任务级超时：按普通失败处理（可重试），错误消息明确标注
+                error = (
+                    f"task `{task.id}` timed out after {task.timeout_seconds}s"
+                )
+                logger.error("Task %s timed out after %ss", task.id, task.timeout_seconds)
+                if attempt >= total_attempts:
+                    _finish_task_run(task_run.id, task_start, PipelineRunStatus.FAILED, error=error)
+                    raise _TaskFailure(error) from None
+                logger.warning(
+                    "Task %s timed out (attempt %d/%d), retrying in %ss",
+                    task.id,
+                    attempt,
+                    total_attempts,
+                    task.retry_delay,
+                )
+                if task.retry_delay > 0:
+                    await asyncio.sleep(task.retry_delay)
             except Exception:
                 if attempt >= total_attempts:
                     error = traceback.format_exc()
@@ -255,7 +292,10 @@ async def run(
     - ``pipeline.timeout_seconds`` 有值时整个任务循环受 ``asyncio.wait_for`` 约束，
       超时 → run FAILED（error 注明 timeout）+ "timeout" 事件；
     - ``resume_from``：断点续跑起始 task id（其前任务 SKIPPED 并复用
-      ``pipeline_run.source_run_id`` 原始 run 的任务输出）。
+      ``pipeline_run.source_run_id`` 原始 run 的任务输出）；
+    - 并发策略 ``pipeline.concurrency``（默认 skip）：同 pipeline 已有
+      运行中 run 时，skip 放弃本次（SKIPPED 留痕），cancel_previous
+      先 kill 旧 run 再执行，parallel 完全并行。
     """
 
     if pipeline_run is None:
@@ -319,6 +359,42 @@ async def run(
                 logger.warning("run skipped: %s", skip_reason)
                 return pipeline_run
 
+        # 并发互斥：同 pipeline 已有运行中 run 时的策略（对所有触发方式生效）。
+        # 默认 skip：重叠触发直接放弃本次并留痕，防止重复写库/重复调用；
+        # cancel_previous：kill 在跑的旧 run（取消在最近 await 点生效）再执行。
+        concurrency = (getattr(pipeline, "concurrency", None) or "skip").lower()
+        if concurrency != "parallel":
+            running_ids = repository.list_running_run_ids(
+                pipeline.id, exclude_run_id=pipeline_run.id
+            )
+            if running_ids:
+                if concurrency == "cancel_previous":
+                    for running_id in running_ids:
+                        _logger.info(
+                            "concurrency=cancel_previous: killing run %d of pipeline %s",
+                            running_id,
+                            pipeline.id,
+                        )
+                        cancel_run(running_id)
+                else:
+                    pipeline_token = pipeline_context.set(pipeline)
+                    run_token = run_context.set(pipeline_run)
+                    logger = get_logger()
+
+                    skip_reason = (
+                        f"concurrency=skip: run #{running_ids[-1]} of this "
+                        "pipeline is still running"
+                    )
+                    pipeline_run = repository.update_run_status(
+                        pipeline_run.id,
+                        PipelineRunStatus.SKIPPED,
+                        end_time=datetime.now(),
+                        duration=(datetime.now() - pipeline_run.start_time).total_seconds(),
+                        error=skip_reason,
+                    )
+                    logger.warning("run skipped: %s", skip_reason)
+                    return pipeline_run
+
         # 进入 RUNNING
         pipeline_run = repository.update_run_status(
             pipeline_run.id, PipelineRunStatus.RUNNING
@@ -326,6 +402,11 @@ async def run(
         pipeline_token = pipeline_context.set(pipeline)
         run_token = run_context.set(pipeline_run)
         logger = get_logger()
+
+        # 注册进活动表（kill API 按 run_id 定位 asyncio.Task 取消）
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            _active_runs[pipeline_run.id] = current_task
 
         logger.info(
             "Executing pipeline `%s` #%d via trigger `%s`",
@@ -394,6 +475,22 @@ async def run(
                 trigger,
                 error=exc.error,
             )
+        except asyncio.CancelledError:
+            # 用户 kill：落终态（error 注明），后续可用断点续跑恢复；
+            # 非 kill 的取消（如进程退出）不落终态，交给启动时崩溃恢复
+            killed = pipeline_run.id in _killed_run_ids
+            _killed_run_ids.discard(pipeline_run.id)
+            logger.warning("Pipeline run %d cancelled by user (kill)", pipeline_run.id)
+            if killed:
+                return _finish_run(
+                    pipeline_run,
+                    PipelineRunStatus.FAILED,
+                    "failed",
+                    pipeline,
+                    trigger,
+                    error="run cancelled by user (kill)",
+                )
+            raise
 
         return _finish_run(
             pipeline_run, PipelineRunStatus.SUCCEEDED, "succeeded", pipeline, trigger
@@ -416,7 +513,85 @@ async def run(
         if pipeline_run is not None:
             # 关闭本次 run 的全部 logger（pipeline 级 + 各 task 级）的文件句柄
             close_run_loggers(pipeline_run.id)
+            _active_runs.pop(pipeline_run.id, None)
         if run_token is not None:
             run_context.reset(run_token)
         if pipeline_token is not None:
             pipeline_context.reset(pipeline_token)
+
+
+# ---------------------------------------------------------------------------
+# 运行管控：kill / 崩溃恢复
+# ---------------------------------------------------------------------------
+
+
+def is_run_active(run_id: int) -> bool:
+    """run 是否正在本进程内执行（有注册的 asyncio.Task）。"""
+    return run_id in _active_runs
+
+
+def cancel_run(run_id: int) -> bool:
+    """请求取消正在执行的 run（kill）：向其 asyncio.Task 投递 CancelledError。
+
+    取消在最近的 await 点生效；同步阻塞型任务（不 await 的普通函数）
+    无法被打断，会在其结束后才终止。返回 False 表示该 run 不在当前
+    进程的执行队列中（未运行/僵尸状态）。
+    """
+    task = _active_runs.get(run_id)
+    if task is None or task.done():
+        return False
+
+    _killed_run_ids.add(run_id)
+    task.cancel()
+    _logger.warning("Kill requested for run %d", run_id)
+    return True
+
+
+def recover_interrupted_runs() -> Dict[str, int]:
+    """崩溃恢复：启动时清理上次进程中断遗留的 PENDING/RUNNING run。
+
+    进程中断（断电/kill 进程/崩溃）时 run 停留在 RUNNING（或尚未开始
+    执行的 PENDING），没有任何执行路径再处理它们。这里统一标记为
+    FAILED（error 注明进程中断），RUNNING 的 task_runs 一并落失败；
+    之后用户可走常规的重跑/断点续跑入口恢复。返回统计：
+    {"runs": 清理的 run 数, "task_runs": 连带失败的 task_run 数}。
+    """
+    now = datetime.now()
+    stats = {"runs": 0, "task_runs": 0}
+
+    interrupted = repository.list_runs_by_statuses(
+        [PipelineRunStatus.RUNNING, PipelineRunStatus.PENDING]
+    )
+    for run_row in interrupted:
+        if run_row.status == PipelineRunStatus.RUNNING.value:
+            error = (
+                "进程中断：服务重启时该运行仍在执行中"
+                "（崩溃恢复自动标记为失败，可用重跑/断点续跑恢复）"
+            )
+        else:
+            error = (
+                "进程中断：服务重启时该运行尚未开始执行"
+                "（崩溃恢复自动标记为失败，可重跑）"
+            )
+        try:
+            stats["task_runs"] += repository.fail_running_task_runs(run_row.id, error)
+            repository.update_run_status(
+                run_row.id,
+                PipelineRunStatus.FAILED,
+                end_time=now,
+                duration=(now - run_row.start_time).total_seconds(),
+                error=error,
+            )
+            close_run_loggers(run_row.id)
+            stats["runs"] += 1
+            _logger.warning(
+                "Recovered interrupted run %d (was %s, pipeline=%s)",
+                run_row.id,
+                run_row.status,
+                run_row.pipeline_id,
+            )
+        except Exception:
+            _logger.error(
+                "Failed to recover interrupted run %d", run_row.id, exc_info=True
+            )
+    return stats

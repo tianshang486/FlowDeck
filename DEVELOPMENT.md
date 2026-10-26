@@ -65,10 +65,10 @@ api/               FastAPI：/api 路由（routers/）+ WS 日志流 + SPA fallb
 - 决策：`orchestrator.start()` 注册两个内部 job：`__flowdeck_retention`（每日 01:00 清理超期 runs 与文件产物）与 `__flowdeck_missed_patrol`（每小时第 10 分钟，回看 65 分钟窗口对比预期触发数 vs 实际 run 数，缺口即发 missed 通知）。
 - 理由：窗口 65 分钟 > 1 小时，容忍巡检 job 自身几分钟延迟。dashboard 统计与巡检均排除 `__flowdeck_` 前缀。
 
-**ADR-6 通知：四类事件、三类模板、yaml 只读**
+**ADR-6 通知：四类事件、三类模板、规则仅 DB（0.3 移除 yaml 双轨）**
 
-- 决策：事件 `failed/succeeded/timeout/missed`；模板 `json/wecom_text/wecom_markdown`；yaml 规则（source="yaml"）经 API 改删一律 400，UI 规则存 DB 可 CRUD，两来源合并匹配。
-- 理由：yaml 是代码侧声明（进版本库），DB 是运行时操作，权责分开避免「配置文件与库不一致」的漂移。
+- 决策：事件 `failed/succeeded/timeout/missed`；模板 `json/wecom_text/wecom_markdown`；规则来源仅 DB（UI/API 创建，即时生效、重启保持）——0.3 起移除 yaml 声明双轨（`settings.notifications` 字段与 source 只读保护一并删除），规则单点维护在界面。
+- 理由：双轨需要维护「yaml 只读保护、来源徽标、合并匹配」三套特例逻辑，而实际部署（本项目与 TotalScheduled 试点）从未用过 yaml 声明——单轨 DB 让「规则在哪改」只有一个答案，UI 改完即时生效。
 
 **ADR-7 前端产物嵌入包根 static**
 
@@ -117,6 +117,18 @@ api/               FastAPI：/api 路由（routers/）+ WS 日志流 + SPA fallb
 - 理由：类型合并参考 DolphinScheduler 把过程/查询做进同一 SQL 表单的产品形态（语义闭环：SQL 和存储过程本质都是数据库）；按用声明参考 Prefect 从函数签名推导参数——先声明再使用的手填成本是主要摩擦，声明自动化比「运行时隐式注入」安全（保留拼错保护与必填校验，见 ADR 之 5.10）。
 - 取舍：参数表（param_defs）仍是唯一事实源，提取结果只是建议、不入库不生效；识别不了的写法（动态键、非字面量默认值、对 `params` 重新赋值）如实标注 unresolved/reassigned，**绝不猜**；语法错返回 `syntax_ok:false` 而非 422（提取是编辑期辅助，语法把关仍归保存链路）。
 
+**ADR-15 运行管控四件套：并发策略（默认 skip）+ kill + 崩溃恢复 + 任务级超时**
+
+- 决策：①`Pipeline.concurrency: parallel|skip|cancel_previous`，**默认 skip**——`run()` 进入 RUNNING 前查 `repository.list_running_run_ids()`，发现同 pipeline 仍有运行中 run 时：skip 放弃本次（SKIPPED 留痕，error 注明 `concurrency=skip: run #N ...`）、cancel_previous 先 `cancel_run()` 旧 run 再执行、parallel 完全并行（原行为）；对全部触发方式生效（含手动）。②kill：executor 模块级 `_active_runs`（run_id → asyncio.Task，进入 RUNNING 注册、finally 注销），`POST /api/runs/{id}/kill` 投递 CancelledError；run 落 FAILED（error=`run cancelled by user (kill)`）后可走常规重跑/断点续跑。③崩溃恢复：`orchestrator.start()` 在 `init_db` 后执行 `recover_interrupted_runs()`——进程中断遗留的 RUNNING/PENDING run 统一标记 FAILED（error 注明「进程中断…可重跑/断点续跑」），连带 RUNNING 的 task_runs；幂等可重复执行。④`Task.timeout_seconds`（默认 None 不限制）：`_run_all_tasks` 用 `asyncio.wait_for` 包裹单任务执行，超时按普通失败处理（**可重试**），与 pipeline 级总超时相互独立。
+- 理由：单机 SQLite 定位下，重叠触发的重复写库是最大现实风险，skip 是最安全的默认（被跳过有 SKIPPED 留痕，不丢信息）；kill 与崩溃恢复互补——「任务失败但知情」走重试，「死活不知情」先承认现实再给续跑入口。取消语义区分来源（`_killed_run_ids` 集合）：用户 kill 落终态，进程退出类取消不落终态（留给下次启动的崩溃恢复），避免「kill 半途服务又挂」出现状态机歧义。
+- 取舍：并发检测只看 RUNNING 状态（PENDING 窗口极小，不纳入）；cancel_previous 的取消在旧任务最近 await 点生效，纯同步阻塞任务会先跑完才让位（与 kill 一致）；`max_instances=10_000` 保留（并发闸门在 run() 层而非调度器层，与 ADR-1 的 executor 级拦截同思路）。
+
+**ADR-16 邮件通知渠道：设置页 SMTP 总开关，未配置即功能不存在**
+
+- 决策：`NotificationRuleSchema` 加 `channel: webhook|email`（默认 webhook，存量规则零迁移）与 `recipients`；SMTP 配置存 `app_settings`（`smtp_config` 键），**设置页未启用/字段不齐时 `repository.get_smtp_config()` 返回 None**——email 规则创建/修改被 422 拒（detail 指引设置页）、engine 分派到 email 规则时仅记 warning 跳过，功能处于完全不可达状态。发送器 `notifications/email_sender.py` 只用标准库 smtplib（`asyncio.to_thread` 执行不阻塞事件循环，security: ssl/starttls/none；服务器未宣告 AUTH 扩展时跳过登录），`PUT /api/system/smtp/test` 发测试邮件。密码不回显（空传 = 沿用已存），关闭时保留已存密码便于再次启用。
+- 理由：钉钉/飞书已有通用 webhook 覆盖，只为邮件单开渠道；「配置即开关」让新能力以沉睡状态上线，对现有 webhook 路径零改动（`_emit` 只加一个按 channel 分派的分支）。
+- 取舍：简版纯文本正文（`templates.render_email`，不复用企微模板）；发送仍 fire-and-forget，失败只记 warning。
+
 ## 3. 目录结构
 
 ```text
@@ -128,8 +140,8 @@ src/flowdeck/
 ├── storage.py         # 运行产物文件存储：logs/run_{id}.jsonl、data/run_{id}/{task_id}.json，含路径穿越防护
 ├── auth/basic.py      # 可选 Basic Auth（settings.auth 为 None 时返回 no-op 依赖）
 ├── pipeline/          # 用户 API 层
-│   ├── task.py        # @task 装饰器：sync 函数经 asyncio.to_thread 执行（contextvars 传播），支持 retries/retry_delay
-│   ├── pipeline.py    # Pipeline 模型（含 timeout_seconds 扩展字段）
+│   ├── task.py        # @task 装饰器：sync 函数经 asyncio.to_thread 执行（contextvars 传播），支持 retries/retry_delay/timeout_seconds
+│   ├── pipeline.py    # Pipeline 模型（含 timeout_seconds / concurrency 扩展字段，ADR-15）
 │   ├── trigger.py     # Trigger 模型（schedule 为任意 APScheduler trigger）
 │   ├── context.py     # pipeline/task/run 三个 ContextVar
 │   ├── schedule.py    # UI 任务的调度配置（cron 列表 / interval / date）→ APScheduler trigger
@@ -158,7 +170,7 @@ src/flowdeck/
 │   └── __init__.py    # get_logger()（按 run+task 唯一命名）+ close_run_loggers()
 ├── notifications/
 │   ├── rules.py       # NotificationRuleSchema（事件/模板的 Literal 校验在这）
-│   ├── engine.py      # RuleManager（规则合并/匹配/异步投递）+ run_missed_patrol
+│   ├── engine.py      # RuleManager（DB 规则匹配/异步投递，含 email 分派）+ run_missed_patrol
 │   └── templates.py   # render_payload：三种模板渲染
 └── static/            # 前端构建产物（npm run build 输出，随包分发）
 ```
@@ -221,17 +233,25 @@ PENDING（创建 run：scheduled 在 run() 内创建；api 由 run_pipeline_now 
   │ reason=="scheduled" → 查 job_overrides（先 trigger 禁用后 pipeline 暂停）→ 查停机日历（ADR-11）
   ├── 命中 → SKIPPED（error 注明原因，写 warning 日志，结束）
   ▼
-RUNNING
+并发互斥门（全部触发方式，ADR-15）：查 list_running_run_ids（排除自身）
+  ├── concurrency=skip 且有运行中 run → SKIPPED（error 注明 concurrency=skip: run #N ...）
+  ├── concurrency=cancel_previous 且有 → 逐个 cancel_run() 旧 run，继续执行
+  ▼
+RUNNING（注册 _active_runs[run_id] = asyncio.Task，供 kill API 定位）
   ├── params 解析失败        → FAILED（事件 failed）
+  ├── 任务级超时             → 单任务按失败处理（可重试，error 注明 timed out after Ns，ADR-15）
   ├── asyncio.wait_for 超时  → FAILED（事件 timeout，独立于 failed）
   ├── 任务链抛错(_TaskFailure)→ FAILED（事件 failed，完整 traceback 落 error）
+  ├── CancelledError（kill） → FAILED（error="run cancelled by user (kill)"，可断点续跑）
+  ├── CancelledError（非 kill，如进程退出）→ 不落终态（留给启动时崩溃恢复）
   └── 全部成功               → SUCCEEDED（事件 succeeded）
-finally：close_run_loggers(run_id) + 重置 ContextVar
+finally：close_run_loggers(run_id) + 注销 _active_runs + 重置 ContextVar
+启动时（orchestrator.start）：recover_interrupted_runs() 把遗留 RUNNING/PENDING 统一标 FAILED（ADR-15）
 ```
 
-新增状态相关逻辑时注意：`_finish_run` 里 DB 写失败不会中断通知发送（run or pipeline\_run 兜底）；超时取消时当前 task 标 FAILED（error="task cancelled: pipeline timed out"）再向上抛。
+新增状态相关逻辑时注意：`_finish_run` 里 DB 写失败不会中断通知发送（run or pipeline\_run 兜底）；超时取消时当前 task 标 FAILED（error 区分来源——`_killed_run_ids` 命中为 "task cancelled by user (kill)"，否则 "task cancelled: pipeline timed out"）再向上抛。kill 对纯同步阻塞任务（无 await）只能在其跑完后终止，取消在最近 await 点生效。
 
-job 注册参数（`orchestrator.register_pipeline`，勿随意改动）：`coalesce=True`（错过的多次触发合并为一次）、`misfire_grace_time=60`（迟到 1 分钟内仍执行）、`max_instances=10_000`（同 job 并发不设限，靠 SQLite 行级隔离各 run）。
+job 注册参数（`orchestrator.register_pipeline`，勿随意改动）：`coalesce=True`（错过的多次触发合并为一次）、`misfire_grace_time=60`（迟到 1 分钟内仍执行）、`max_instances=10_000`（同 job 并发不设限——重叠防护已上移到 run() 层的并发互斥门，ADR-15）。`register_pipeline` 新增 `concurrency` 透传（默认 skip）。
 
 ### 5.3 job\_overrides 机制
 
@@ -247,8 +267,9 @@ job 注册参数（`orchestrator.register_pipeline`，勿随意改动）：`coal
 
 - **新增事件类型**：改 `notifications/rules.py` 的 `Literal` + `engine.py` 相应 emit 调用（枚举同时被前端 types 依赖，需同步 `frontend/src/api/types.ts`）
 - **新增模板**：`templates.py` 的 `render_payload` 加分支 + rules.py 的 template `Literal`
+- **新增投递渠道**：rules.py 的 `channel` `Literal` + `engine._emit` 按 channel 分派（现两路：webhook → `_send`，email → `_dispatch_email`）；邮件正文渲染在 `templates.render_email`（纯文本，不复用企微模板），SMTP 发送在 `email_sender.py`（仅标准库，`to_thread` 执行）。渠道可用性以 `repository.get_smtp_config()` 为总开关（ADR-16）：新增渠道必须实现同样的「未配置 = 不可达」门控——API 层拒建规则、engine 层跳过仅告警
 - 投递全部 fire-and-forget（`_spawn` 保持强引用防 GC），任何失败只记 warning；新增发送逻辑不得阻塞或抛出
-- **注意防环**：engine 被 executor/orchestrator 引用，反向 import config/database/orchestrator 必须延迟到函数内（见 engine.py 模块头注释）
+- **注意防环**：engine 被 executor/orchestrator 引用，反向 import config/database/orchestrator 必须延迟到函数内（见 engine.py 模块头注释；email_sender.py 同样遵守）
 
 ### 5.6 时间语义约定（写新代码必须遵守）
 
@@ -313,6 +334,23 @@ fire_time = job.trigger.get_next_fire_time(None, search_from)
 - **改动警戒**：`build_time_vars` 是 sql / procedure / http / python 四条公共路径的交汇点，改它等于改四类任务。改完必跑 `verify_backend.py`（其中的 8b 段专测优先级、白名单、必填、嵌套展开（渲染/补数跟随/链式顺序无关/查环）、defs 解析与降级）。
 - **按用声明（ADR-14）**：`paramextract.extract_task_params` 按类型分派——python 走 `ast.parse`（只解析不执行；`params['x']` → 必填、`params.get('x', 字面量)` → 选填+默认值；动态键/非字面量默认值/重新赋值 → unresolved/reassigned 如实标注）；sql/procedure/http 走 `${var}` 正则（内置 `data_date/today/now` 不算参数）。挂载在 `POST /api/ui-pipelines/params/extract`，返回结构是**建议**（`params` 列表 + `unresolved` + `reassigned` + `syntax_ok`），前端 diff 勾选后由用户合并进参数表——提取结果永不直接入库。改提取逻辑必跑 `verify_api.py`（`test_ui_param_extract` 段覆盖 AST 各分支与 422）。
 
+### 5.11 日志双轨约定（get\_logger vs getLogger(\_\_name\_\_)）
+
+两套 logging 并存是刻意设计，按「**日志的读者是谁**」划分，不按「要不要日志」划分：
+
+| | `flowdeck.logger.get_logger()` | `logging.getLogger(__name__)` |
+|---|---|---|
+| 读者 | **用户**：运行详情页日志终端 / JSONL 文件 | **运维**：服务控制台 / uvicorn 输出 |
+| 作用域 | 一次 run（依赖 contextvars 的 pipeline/run/task 上下文） | 模块全局生命周期 |
+| 落点 | `logs/run_{id}.jsonl` + WS 实时广播 | 仅控制台 |
+| 用在哪 | `executor._run_all_tasks`、任务函数内、补数 worker——一切 run 执行路径 | orchestrator 启动/注册、API 路由、repository、通知 engine，以及 executor 的框架级事件（kill 请求、崩溃恢复标记、注册幂等提示） |
+
+规则：
+
+- 在 run 执行路径内**且用户应该看到** → `get_logger()`；其余一律 `getLogger(__name__)`。executor 里两者并存是刻意的：对用户可见的 run 事件（进入 RUNNING、被跳过原因、被 kill）走 run logger 写进文件；管理动作（收到 kill 请求、崩溃恢复清理了几条）走模块 logger 只进框架日志——同一次 kill 两个轨道各记一条，读者不同
+- `get_logger()` 只能在函数体内调用（读 contextvars），**禁止模块级/import 时调用**；无上下文时退化为 `flowdeck.manual` 控制台 logger——不崩溃但**用户在详情页看不到**，属隐性错误用法，写代码时遇到「日志没出现在运行详情」先查调用位置是否在 run 上下文内
+- run 作用域 logger 的 handler 由 `close_run_loggers(run_id)` 在 finally 统一回收（句柄泄漏教训见第 8 节）；新增产生 run logger 的路径必须保证能走到该回收点
+
 ## 6. 前端开发指南
 
 技术栈：Vue 3.5 + TS + Vite 8 + Pinia + Vue Router + ECharts；ESLint 9 flat config（`eslint.config.mjs`）。无 Prettier、无 pnpm、无 Tailwind（已评估否决：单人项目无格式协作需求，全量格式化 = 无意义 diff，设计系统已落地 tokens.css）。
@@ -348,7 +386,7 @@ fire_time = job.trigger.get_next_fire_time(None, search_from)
 | UiPipelinesView          | `/ui-tasks`                     | 任务配置列表：类型下拉新建、目标列随类型显示（数据源名 / 凭证名 / —）、启停、编辑（按类型分派形态）、补数、删除、测试连接 |
 | UiTaskEditorView         | `/ui-tasks/new`、`/ui-tasks/edit/:id` | 全屏编辑页：HTTP / Python 任务的左表单 + 右面板（渲染预览 / 测试请求 / 保存）；SQL·存储过程仍用弹窗（见 6.7） |
 | ScheduleExceptionsView   | `/schedule-exceptions`          | 停机日历：日期区间 + 范围（全部/指定任务）+ 原因，列表含实时状态（生效中/已过期/未开始）                        |
-| NotificationsView        | `/notifications`                | 规则表格、启用开关、yaml 只读徽标、新建/编辑/删除弹窗                                          |
+| NotificationsView        | `/notifications`                | 规则表格（事件/投递目标/启用开关）、新建/编辑/删除弹窗（渠道卡片：Webhook/邮件）                                          |
 | SettingsView             | `/settings`                     | 外观/语言/时间显示/数据管理（保留天数在线改+存储统计+立即清理）/运行时信息/配置说明/关于                       |
 
 ### 6.4 api client 只读约定
@@ -373,7 +411,7 @@ fire_time = job.trigger.get_next_fire_time(None, search_from)
 **为什么不是一个弹窗走天下**：HTTP 请求（方法 + URL + 认证 + 查询参数 + 请求头 + 五种请求体 + 判定规则 + 响应处理）与 Python 脚本（整段代码正文）在同一个弹窗里必然要求纵向滚动，字段之间看不出主次；而 SQL / 存储过程只要「数据源 + 脚本 + 调度 + 超时重试」，弹窗宽度刚好。故：**SQL / 存储过程 = 列表页弹窗；HTTP / Python = 全屏编辑页**（两种形态共用 `TaskMetaForm` 与 `uitasks/types.ts`，编辑逻辑只有一套）。
 
 - 入口：`UiPipelinesView` 的「新建任务」是类型下拉（`TaskTypeMenu`，三类：数据库任务 / HTTP / Python）——数据库任务直接开弹窗（弹窗内「执行方式」单选 SQL 脚本 / 存储过程，ADR-14）；HTTP / Python 跳 `/ui-tasks/new?type=...` 全屏页。
-- 全屏页（`UiTaskEditorView`）布局：左侧主表单按类型分派（`ApiTaskForm` / `PythonTaskForm`）+ `TaskMetaForm`（名称·描述·调度·超时·重试·动态参数）；右侧固定 `TaskTestPanel`——渲染预览（`POST /api/ui-pipelines/render`，可传变量覆盖模拟补数）、测试（`/http/test`、`/python/test`，返回 `ok:false` 就地展示红字）、保存、返回。
+- 全屏页（`UiTaskEditorView`）布局：左侧主表单按类型分派（`ApiTaskForm` / `PythonTaskForm`）+ `TaskMetaForm`（名称·描述·调度·并发策略·超时·重试·动态参数）；右侧固定 `TaskTestPanel`——渲染预览（`POST /api/ui-pipelines/render`，可传变量覆盖模拟补数）、测试（`/http/test`、`/python/test`，返回 `ok:false` 就地展示红字）、保存、返回。
 - 组件里不许直接 `fetch`：一律走 `api/client.ts` 的封装（6.4）；禁止硬编码颜色（6.1），只用 `var(--*)` 令牌与既有 `fd-input` / `fd-tag` / `form__field` 类。
 - **i18n 转义坑（实机踩过，会导致整块表单消失）**：`${...}` 与 `{...}` 出现在文案里会被 vue-i18n 当插值，必须写成 `{'$'}{'{'}name{'}'}` 形式，否则运行期报「not a function」或缺参。**示例代码类文案同样适用**：`pyPlaceholder` 里的 Python 字典字面量 `{'id': i}` 曾漏转义，vue-i18n 编译抛 `SyntaxError: 7`，表现为 Python 表单整块不渲染（`CodeArea` 一个都不出现），而页面其余部分正常——查这类「局部区块凭空消失」时先看控制台有没有 i18n 语法错，别去查组件本身。新增/修改任何含花括号的文案后，务必进页面确认该区块实际渲染。
 - 类型切换要重置非本类型字段（与后端 `_row_to_fields` 的归一化对齐）：从 SQL 切到 HTTP 时清空数据源，切回 SQL 时清空请求规格——两端同一套语义，避免出现「前端留着、后端已清、再保存又变回来」的错觉。
@@ -395,11 +433,13 @@ npm run build    # vue-tsc 类型检查 + 构建，产物输出 ../src/flowdeck/
 | 脚本                  | 覆盖面                                                                                                                                                                      | 运行                                                                                                                             |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
 | `verify_backend.py` | 调度核心 + 通知引擎 + 顶层导出 + 参数引擎（94 项断言）：注册幂等、定时触发、SKIPPED 语义、参数校验、超时、任务重试、断点续跑、UI 任务注册/补数、webhook 捕获、reason 区分、missed 巡检冒烟、resume_at 到期自动恢复，以及**声明式动态参数**（三级取值优先级、未声明 override 仍拒、必填缺位、嵌套默认值展开（渲染 / 补数跟随 / 链式顺序无关 / 查环）、defs 严格解析 / 非法名拒绝、旧平铺参数降级、`build_param_model` 字段清单）与 **Python 执行器**（`check_script` 行号、`format_script_error` 裁剪、`result` 落盘 / 未设置 result、`test_python_script` 超时早退）                                             | `d:\py\FlowDeck\.venv\Scripts\python.exe scripts\verify_backend.py`                                                            |
-| `verify_api.py`     | API 契约（339 项断言）：TestClient 全端点、WS 实时日志、pause→SKIPPED、pause resume_at 定时恢复、批量暂停/恢复、system storage/cleanup/settings、通知 CRUD 与 yaml 保护、UI 任务 CRUD/预览/热注册/补数、数据源模板与三层路由、连通性测试端点、**参数提取**（`/params/extract`：AST 必填/默认值/动态键/重新赋值/同名合并/语法错、`${var}` 内置变量排除、procedure extra_texts、http 三处提取、未知类型 422）、停机日历、运行重跑/断点续跑、SPA fallback、uvicorn 子进程冒烟，以及 **HTTP 任务**（凭证列表不含密文、渲染预览、四类认证试跑、判定不通过、连接失败中文转译、变量渲染进 query/header/body）与 **Python 任务**（语法错 422 带行号与原文、运行期报错裁剪、`result` / 未设置 result 落盘、嵌套默认值任务真跑落盘 `nd == dd`）。注意：SPA 测试会把临时页面写进真实产物目录 `src/flowdeck/static`，写前逐文件字节级备份、结束后恢复，跑完勿中途杀进程 | `d:\py\FlowDeck\.venv\Scripts\python.exe scripts\verify_api.py`                                                                |
+| `verify_api.py`     | API 契约（337 项断言）：TestClient 全端点、WS 实时日志、pause→SKIPPED、pause resume_at 定时恢复、批量暂停/恢复、system storage/cleanup/settings、通知 CRUD、UI 任务 CRUD/预览/热注册/补数、数据源模板与三层路由、连通性测试端点、**参数提取**（`/params/extract`：AST 必填/默认值/动态键/重新赋值/同名合并/语法错、`${var}` 内置变量排除、procedure extra_texts、http 三处提取、未知类型 422）、停机日历、运行重跑/断点续跑、SPA fallback、uvicorn 子进程冒烟，以及 **HTTP 任务**（凭证列表不含密文、渲染预览、四类认证试跑、判定不通过、连接失败中文转译、变量渲染进 query/header/body）与 **Python 任务**（语法错 422 带行号与原文、运行期报错裁剪、`result` / 未设置 result 落盘、嵌套默认值任务真跑落盘 `nd == dd`）。注意：SPA 测试会把临时页面写进真实产物目录 `src/flowdeck/static`，写前逐文件字节级备份、结束后恢复，跑完勿中途杀进程 | `d:\py\FlowDeck\.venv\Scripts\python.exe scripts\verify_api.py`                                                                |
 | `verify_demo.py`    | demo 全链路（54 项断言）：子进程起真实服务（8655），httpx 验证注册/定时/日志时区/输出/参数/ETL/失败超时/通知/dashboard/stats/暂停恢复，以及**界面任务真跑**（HTTP 任务打自身 `/api/health` + 状态码段 + `json_checks` + 响应头采集；Python 任务 `result` 落盘 + `${data_date}` 渲染）                                                                                | `d:\py\FlowDeck\.venv\Scripts\python.exe scripts\verify_demo.py`                                                               |
-| `verify_e2e.py`     | E2E 深度测试：24 场景 129 项断言——三触发器/参数校验/任务链/超时/暂停重启保持/WS/统计精确性/retention/missed 巡检/通知 CRUD 与企微真实送达/边界/并发                                                                       | `d:\py\TotalScheduled\.venv\Scripts\python.exe scripts\verify_e2e.py`（企微送达场景读取 TotalScheduled 的 webhooks.yaml，故用其 venv；详见脚本头部） |
+| `verify_runtime.py` | 运行管控 + 邮件渠道（9 场景 41 项断言）：kill API（终态留痕/重复 kill 422/404）、任务级超时、并发三策略（skip/cancel_previous/parallel）、崩溃恢复（RUNNING/PENDING 僵尸重启后标 FAILED + 幂等 + 恢复后调度正常）、邮件渠道门控（未启用 SMTP 建 email 规则 422、webhook 不受影响）、邮件真实送达（内置迷你 SMTP 服务器捕获 DATA，断言解码后主题/正文/收件人）、SMTP 关闭回归（engine 跳过不报错、email 规则改/建被拒） | `d:\py\FlowDeck\.venv\Scripts\python.exe scripts\verify_runtime.py` |
 
-**改动后的最低验证组合**：改 executor/orchestrator → verify\_backend；改 API → verify\_api；改 demo 相关 → verify\_demo；改 UI 任务执行层（sql/http/python 执行器、paramdefs、timevars、ui\_registry）→ verify\_backend + verify\_api（HTTP/Python 契约在这）+ verify\_demo（真跑）；动核心语义（暂停/通知/存储）→ 全跑 verify\_e2e。**改了前端源码必须** **`npm run build`**，否则包内 static 还是旧产物。
+**⚠️ e2e 的版本语义**：`verify_e2e.py` 在 TotalScheduled venv 里运行，其子应用（APP_SOURCE）导入的是该 venv **已安装的 whl 版 flowdeck（0.2.0）**，不是工作区源码——工作区新特性（kill/并发/邮件等）必须走第 9 节发版流程（uv build + 重装 whl）后才会被 e2e 覆盖；APP_SOURCE 里也只能用安装版已支持的 API。当前 e2e 为 24 场景 127 项断言。
+
+**改动后的最低验证组合**：改 executor/orchestrator → verify\_backend + verify\_runtime（kill/并发/崩溃恢复契约在这）；改 API → verify\_api + verify\_runtime（邮件门控/SMTP 设置契约在这）；改 demo 相关 → verify\_demo；改 UI 任务执行层（sql/http/python 执行器、paramdefs、timevars、ui\_registry）→ verify\_backend + verify\_api（HTTP/Python 契约在这）+ verify\_demo（真跑）；动核心语义（暂停/通知/存储）→ 全跑 verify\_e2e。**改了前端源码必须** **`npm run build`**，否则包内 static 还是旧产物。
 
 ## 8. 已知经验与坑
 
@@ -416,6 +456,7 @@ npm run build    # vue-tsc 类型检查 + 构建，产物输出 ../src/flowdeck/
 - **不要为「净化错误信息」去改 executor 的落错逻辑**：Python 脚本运行期异常的 run.error 由 executor `traceback.format_exc()` 落库，因此通知摘要（取最后一行）可能是脚本原文行。执行器内部已提供裁剪摘要（`format_script_error`，在任务输出的错误字段里）。改 executor 落错会连带改掉所有任务类型的错误摘要与 `_error_summary` 的取行假设（已实测：改完反而更差），正确做法是在执行器侧产出可读摘要，而不是动框架。
 - **测试端点失败是 200 + `ok:false`，不是 422**：HTTP 判定不通过 / 远端返回 500 / 连接超时都属于「配置合法但现实如此」，用 422 会让前端把「远端问题」显示成「表单填错」，误导使用者改配置。只有配置本身非法（如 JSON body 不是合法 JSON、凭证名未定义、脚本语法错）才 422。
 - **i18n 文案里的花括号必须转义，否则整块组件不渲染（已修）**：`{'id': i}` 这类示例代码直接写进 locale，vue-i18n 编译抛 `SyntaxError: 7`，组件 setup 阶段即中断——症状是页面某块内容凭空消失、其余部分完全正常，且构建期毫无告警（`npm run build` 照过，`vue-tsc` 也看不出）。写 `{'$'}{'{'}var{'}'}` 转义；仅靠类型检查与构建看不出这类问题，改完文案必须实机打开对应页面。
+- **i18n 文案里的裸 `@` 同样是语法错误（已修）**：`@` 是 vue-i18n linked-message 前缀，`me@example.com` 直接写进文案会让该消息编译抛 `SyntaxError: 10`（console 报 `{code: 10, domain: "tokenizer"}`）——症状比花括号更隐蔽：点击切换后**表单状态不更新、弹窗在约 1 秒后凭空关闭**，无 JS 异常、无构建告警。写 `me{'@'}example.com` 转义（同 `{'@all'}` 的既有写法）；排查这类「点击无效 + 弹窗自动关闭」问题先看 console 的 tokenizer 报错。
 - **`.gitignore` 排除 static 会让 hatchling 静默漏打前端产物（已修）**：把 `src/flowdeck/static` 加入 `.gitignore` 后，`uv build` 照常「Successfully built」，但 whl 里 static 条目为 0，安装后 `GET /` 返回 404（SPA fallback 找不到 `index.html`）。hatchling 默认尊重 VCS ignore，生成物必须用 `[tool.hatch.build] artifacts` 显式声明才进包。排查看 `/` 404 时先数 whl 里的 static 文件，别先怀疑路由或静态 mount。
 
 ## 9. 版本与发布

@@ -3,7 +3,7 @@
 用法：d:/py/FlowDeck/.venv/Scripts/python.exe scripts/verify_api.py
 
 覆盖：进程内 TestClient 全契约端点（含 WebSocket 实时日志、pause→SKIPPED、
-notifications CRUD 与 yaml 保护、SPA fallback、UI 任务 CRUD/预览/校验、
+notifications CRUD、SPA fallback、UI 任务 CRUD/预览/校验、
 run 重跑与断点续跑）、uvicorn 子进程冒烟。
 """
 
@@ -122,8 +122,9 @@ register_pipeline(
     id="cron_seconds",
     tasks=[quick],
     triggers=[Trigger(id="every_second", schedule=CronTrigger(second="*"))],
+    concurrency="parallel",
 )
-register_pipeline(id="manual_params", tasks=[ws_loop], params=DemoParams)
+register_pipeline(id="manual_params", tasks=[ws_loop], params=DemoParams, concurrency="parallel")
 register_pipeline(id="always_fail", tasks=[boom])
 
 
@@ -582,12 +583,6 @@ def test_notifications(client):
 
     check("PUT 未知规则 404", client.put("/api/notifications/999999", json=payload).status_code == 404)
     check("DELETE 未知规则 404", client.delete("/api/notifications/999999").status_code == 404)
-
-    # yaml 规则保护：直接向 DB 插入 source=yaml 的行
-    yaml_row = repository.create_rule({**payload, "source": "yaml"})
-    check("yaml 规则 PUT 400", client.put(f"/api/notifications/{yaml_row.id}", json=payload).status_code == 400)
-    check("yaml 规则 DELETE 400", client.delete(f"/api/notifications/{yaml_row.id}").status_code == 400)
-    repository.delete_rule(yaml_row.id)
 
     r = client.delete(f"/api/notifications/{rule_id}")
     check("DELETE ui 规则 200", r.status_code == 200 and r.json() == {"ok": True}, r.text[:120])

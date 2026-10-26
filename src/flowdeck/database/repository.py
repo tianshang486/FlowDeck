@@ -74,6 +74,12 @@ def _migrate_schema(engine) -> None:
                 conn.execute(
                     text("ALTER TABLE notification_rules ADD COLUMN mentioned_list TEXT")
                 )
+        for name, ddl in (("channel", "VARCHAR"), ("recipients", "TEXT")):
+            if name not in columns:
+                with engine.begin() as conn:
+                    conn.execute(
+                        text(f"ALTER TABLE notification_rules ADD COLUMN {name} {ddl}")
+                    )
 
     if "pipeline_runs" in tables:
         columns = {col["name"] for col in inspector.get_columns("pipeline_runs")}
@@ -90,6 +96,7 @@ def _migrate_schema(engine) -> None:
             ("credential", "VARCHAR"),
             ("request_json", "TEXT"),
             ("param_defs_json", "TEXT"),
+            ("concurrency", "VARCHAR"),
         ]
         missing = [(name, ddl) for name, ddl in pending if name not in columns]
         if missing:
@@ -207,6 +214,42 @@ def list_failed_recent(limit: int = 10) -> List[models.PipelineRun]:
         )
 
 
+def list_runs_by_statuses(
+    statuses: List[Union[str, PipelineRunStatus]],
+) -> List[models.PipelineRun]:
+    """按状态集合查 runs（崩溃恢复用：启动时找遗留的 RUNNING/PENDING）。"""
+    values = [_status_value(status) for status in statuses]
+    with SessionLocal() as db:
+        return (
+            db.query(models.PipelineRun)
+            .filter(models.PipelineRun.status.in_(values))
+            .order_by(models.PipelineRun.id.asc())
+            .all()
+        )
+
+
+def fail_running_task_runs(run_id: int, error: str) -> int:
+    """把 run 下仍处于 RUNNING 的 task_runs 标记为 FAILED，返回条数（崩溃恢复用）。"""
+    with SessionLocal() as db:
+        rows = (
+            db.query(models.TaskRun)
+            .filter(
+                models.TaskRun.run_id == run_id,
+                models.TaskRun.status == PipelineRunStatus.RUNNING.value,
+            )
+            .all()
+        )
+        now = datetime.now()
+        for row in rows:
+            row.status = PipelineRunStatus.FAILED.value
+            row.end_time = now
+            row.duration = (now - row.start_time).total_seconds()
+            row.error = error
+        if rows:
+            db.commit()
+        return len(rows)
+
+
 def delete_runs_before(cutoff: datetime) -> List[int]:
     """删除 start_time 早于 cutoff 的 runs（连同 task_runs），返回被删的 run id 列表。"""
     with SessionLocal() as db:
@@ -227,6 +270,20 @@ def delete_runs_before(cutoff: datetime) -> List[int]:
             db.commit()
 
         return ids
+
+
+def list_running_run_ids(
+    pipeline_id: str, exclude_run_id: Optional[int] = None
+) -> List[int]:
+    """同 pipeline 仍处于 RUNNING 的 run id 列表（并发互斥判断用）。"""
+    with SessionLocal() as db:
+        query = db.query(models.PipelineRun.id).filter(
+            models.PipelineRun.pipeline_id == pipeline_id,
+            models.PipelineRun.status == PipelineRunStatus.RUNNING.value,
+        )
+        if exclude_run_id is not None:
+            query = query.filter(models.PipelineRun.id != exclude_run_id)
+        return [row[0] for row in query.all()]
 
 
 def first_run_time(pipeline_id: str, trigger_id: str) -> Optional[datetime]:
@@ -535,6 +592,8 @@ _RULE_COLUMN_NAMES = (
     "webhook_url",
     "template",
     "mentioned_list",
+    "channel",
+    "recipients",
     "enabled",
     "source",
 )
@@ -557,6 +616,11 @@ def _rule_model_fields(
     if "mentioned_list" in fields:
         fields["mentioned_list"] = json.dumps(
             fields.get("mentioned_list") or [], ensure_ascii=False
+        )
+
+    if "recipients" in fields:
+        fields["recipients"] = json.dumps(
+            fields.get("recipients") or [], ensure_ascii=False
         )
 
     fields.setdefault("source", "ui")
@@ -623,6 +687,7 @@ SETTING_DISPLAY_TZ = "display_tz"
 SETTING_EXPECTED_UTC_OFFSET = "expected_utc_offset"
 SETTING_ALLOWED_ORIGINS = "allowed_origins"
 SETTING_AUTH_CONFIG = "auth_config"
+SETTING_SMTP_CONFIG = "smtp_config"
 
 
 def get_setting(key: str) -> Optional[str]:
@@ -702,6 +767,29 @@ def get_auth_config() -> Optional[Dict[str, Any]]:
     return data if isinstance(data, dict) else None
 
 
+def get_smtp_config() -> Optional[Dict[str, Any]]:
+    """DB 中的 SMTP 配置；「已启用且必填项齐全」才返回 dict，否则 None。
+
+    返回结构：{enabled, host, port, security, username, password, from_addr}。
+    email 通知渠道以此为总开关（设置页未配置 = 功能不存在）。
+    """
+    try:
+        raw = get_setting(SETTING_SMTP_CONFIG)
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict) or not data.get("enabled"):
+        return None
+    if not (data.get("host") and data.get("from_addr")):
+        return None
+    return data
+
+
 # ---------------------------------------------------------------------------
 # UIPipelines（界面定义的 sql/procedure/http/python 任务）
 # ---------------------------------------------------------------------------
@@ -721,6 +809,7 @@ _UI_PIPELINE_FIELDS = (
     "timeout_seconds",
     "retries",
     "retry_delay",
+    "concurrency",
     "enabled",
 )
 

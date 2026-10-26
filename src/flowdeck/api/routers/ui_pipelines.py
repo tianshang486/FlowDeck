@@ -83,6 +83,8 @@ class UIPipelineInput(BaseModel):
     timeout_seconds: Optional[float] = Field(default=None, gt=0)
     retries: int = Field(default=0, ge=0)
     retry_delay: float = Field(default=0.0, ge=0)
+    concurrency: Optional[str] = "skip"
+    """并发策略：parallel / skip（默认）/ cancel_previous"""
     enabled: bool = True
 
 
@@ -108,6 +110,9 @@ def _validate_input(data: UIPipelineInput) -> None:
     """
     if data.task_type not in TASK_TYPES:
         _fail(f"任务类型必须是 {' / '.join(TASK_TYPES)} 之一")
+
+    if (data.concurrency or "skip") not in ("parallel", "skip", "cancel_previous"):
+        _fail("并发策略必须是 parallel / skip / cancel_previous 之一")
 
     if data.task_type in SQL_TASK_TYPES:
         if not data.sql_text.strip():
@@ -210,6 +215,7 @@ def _row_to_fields(data: UIPipelineInput) -> Dict[str, Any]:
         "timeout_seconds": data.timeout_seconds,
         "retries": data.retries,
         "retry_delay": data.retry_delay,
+        "concurrency": data.concurrency or "skip",
         "enabled": data.enabled,
     }
 
@@ -231,6 +237,7 @@ def _serialize_row(row) -> Dict[str, Any]:
         "timeout_seconds": row.timeout_seconds,
         "retries": row.retries,
         "retry_delay": row.retry_delay,
+        "concurrency": row.concurrency or "skip",
         "enabled": row.enabled,
         "updated_at": row.updated_at,
         "registered": orchestrator.get_pipeline(row.id) is not None,

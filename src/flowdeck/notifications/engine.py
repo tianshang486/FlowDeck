@@ -1,13 +1,12 @@
-"""通知引擎：规则合并（yaml + DB）、事件匹配与异步投递、missed 巡检。
+﻿"""通知引擎：规则来源 DB、事件匹配与异步投递、missed 巡检。
 
 emit 全部 fire-and-forget：内部 spawn asyncio task，任何失败只记 warning，
 绝不影响主流程。
 
-防环说明：config.py 顶层 import notifications.rules，会先执行本包的
-__init__；因此本模块**不得**在模块顶层 import flowdeck.config /
-flowdeck.database，相关导入一律延迟到函数内；``run_missed_patrol``
-对 orchestrator 同样函数内延迟 import（engine 被 executor/orchestrator
-调用，反向引用必须延迟），确保 ``import flowdeck`` 及任意子模块导入无环。
+防环说明：本模块被 executor/orchestrator 引用，反向 import
+flowdeck.config / flowdeck.database 必须延迟到函数内；
+``run_missed_patrol`` 对 orchestrator 同样函数内延迟 import，
+确保 ``import flowdeck`` 及任意子模块导入无环。
 """
 
 import asyncio
@@ -20,7 +19,7 @@ from typing import Any, Coroutine, Dict, List
 import httpx
 
 from flowdeck.notifications.rules import NotificationRuleSchema
-from flowdeck.notifications.templates import render_payload
+from flowdeck.notifications.templates import render_email, render_payload
 
 _logger = logging.getLogger(__name__)
 
@@ -64,15 +63,41 @@ def _row_to_schema(row) -> NotificationRuleSchema:
     """DB 规则行 → NotificationRuleSchema（解析失败抛异常由调用方处理）。"""
     events = json.loads(row.events) if row.events else []
     mentioned_list = json.loads(row.mentioned_list) if row.mentioned_list else []
+    recipients = json.loads(row.recipients) if getattr(row, "recipients", None) else []
     return NotificationRuleSchema(
         name=row.name,
         events=events,
         pipeline_pattern=row.pipeline_pattern or "",
-        webhook_url=row.webhook_url,
+        webhook_url=row.webhook_url or "",
         template=row.template or "json",
         mentioned_list=mentioned_list,
+        channel=getattr(row, "channel", None) or "webhook",
+        recipients=recipients,
         enabled=row.enabled,
     )
+
+
+async def _dispatch_email(rule: NotificationRuleSchema, event: str, context: dict) -> None:
+    """email 渠道投递：SMTP 未配置时跳过并记 warning（配置门控）。"""
+    from flowdeck.database import repository
+    from flowdeck.notifications.email_sender import send_email
+
+    cfg = repository.get_smtp_config()
+    if cfg is None:
+        _logger.warning(
+            "Email notification channel is not enabled (configure SMTP in "
+            "settings); rule %s skipped",
+            rule.name,
+        )
+        return
+
+    recipients = [r for r in (rule.recipients or []) if r]
+    if not recipients:
+        _logger.warning("Email rule %s has no recipients, skipped", rule.name)
+        return
+
+    subject, body = render_email(rule, event, context)
+    await send_email(cfg, recipients, subject, body)
 
 
 def _db_rules() -> List[NotificationRuleSchema]:
@@ -94,18 +119,13 @@ def _db_rules() -> List[NotificationRuleSchema]:
 
 
 class RuleManager:
-    """规则来源：settings.notifications（source="yaml"）+ repository DB 规则。"""
+    """规则来源：repository DB 规则（UI/API 创建，即时生效）。"""
 
     def list_rules(self) -> List[Dict[str, Any]]:
-        """合并 yaml 与 DB 规则（dict 形式，含 id/source 供 UI/API 使用）。"""
-        from flowdeck.config import settings
+        """DB 规则列表（dict 形式，含 id/source 供 UI/API 使用）。"""
+        from flowdeck.database import repository
 
         rules: List[Dict[str, Any]] = []
-
-        for rule in settings.notifications:
-            rules.append({**rule.model_dump(), "id": None, "source": "yaml"})
-
-        from flowdeck.database import repository
 
         for row in repository.list_rules_db():
             try:
@@ -127,11 +147,7 @@ class RuleManager:
 
     def _matching_rules(self, event: str, pipeline_id: str) -> List[NotificationRuleSchema]:
         """enabled 且 events 命中且 pipeline_pattern 正则 fullmatch（空串匹配全部）。"""
-        from flowdeck.config import settings
-
-        candidates: List[NotificationRuleSchema] = (
-            list(settings.notifications) + _db_rules()
-        )
+        candidates: List[NotificationRuleSchema] = _db_rules()
 
         matched: List[NotificationRuleSchema] = []
         for rule in candidates:
@@ -191,6 +207,10 @@ class RuleManager:
 
         for rule in rules:
             try:
+                if rule.channel == "email":
+                    _spawn(_dispatch_email(rule, event, context))
+                    continue
+
                 payload = render_payload(rule, event, context)
             except Exception:
                 _logger.warning(

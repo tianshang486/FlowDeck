@@ -26,6 +26,8 @@ export interface ScheduleState {
   timeout: number | null
   retries: number | null
   retry_delay: number | null
+  /** 并发策略：parallel=允许并行；skip=上次未结束跳过本次（默认）；cancel_previous=取消旧运行 */
+  concurrency: 'parallel' | 'skip' | 'cancel_previous'
 }
 
 const props = defineProps<{ state: ScheduleState }>()
@@ -38,6 +40,12 @@ const SCHED_OPTIONS = computed(() => [
   { value: 'cron', label: t('uitasks.schedCron'), tone: 'neutral' as const },
   { value: 'interval', label: t('uitasks.schedInterval'), tone: 'info' as const },
   { value: 'date', label: t('uitasks.schedDate'), tone: 'warning' as const },
+])
+
+const CONCURRENCY_OPTIONS = computed(() => [
+  { value: 'skip', label: t('uitasks.concurrencySkip'), tone: 'info' as const },
+  { value: 'cancel_previous', label: t('uitasks.concurrencyCancel'), tone: 'warning' as const },
+  { value: 'parallel', label: t('uitasks.concurrencyParallel'), tone: 'neutral' as const },
 ])
 
 type NumKey =
@@ -90,6 +98,16 @@ const INTERVAL_UNITS: { key: NumKey; label: string }[] = [
       <span class="sf__label">{{ t('uitasks.fieldRunAt') }}</span>
       <DatePickerField v-model="props.state.runAt" type="datetime" />
       <span class="sf__hint">{{ t('uitasks.runAtHint') }}</span>
+    </div>
+
+    <div class="sf__field">
+      <span class="sf__label">{{ t('uitasks.fieldConcurrency') }}</span>
+      <TagRadioGroup
+        :model-value="props.state.concurrency"
+        :options="CONCURRENCY_OPTIONS"
+        @update:model-value="(v) => (props.state.concurrency = v as ScheduleState['concurrency'])"
+      />
+      <span class="sf__hint">{{ t('uitasks.concurrencyHint') }}</span>
     </div>
 
     <div class="sf__grid">
