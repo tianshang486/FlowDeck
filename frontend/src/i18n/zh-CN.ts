@@ -499,6 +499,8 @@ export default {
     eventSucceeded: '成功',
     eventTimeout: '超时',
     eventMissed: '未按计划',
+    eventSkipped: '跳过',
+    eventAlert: '业务告警',
     templateJson: '通用 JSON',
     templateWecomText: '企微文本',
     templateWecomMarkdown: '企微 Markdown',

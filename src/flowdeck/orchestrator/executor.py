@@ -373,6 +373,13 @@ async def run(
                     error=skip_reason,
                 )
                 logger.warning("run skipped: %s", skip_reason)
+                # 跳过也发通知事件（error 字段携带跳过原因），匹配规则自行决定是否接收
+                try:
+                    notification_manager.emit_run_event(
+                        "skipped", pipeline_run, pipeline, trigger
+                    )
+                except Exception:
+                    _logger.warning("Failed to emit skipped event", exc_info=True)
                 return pipeline_run
 
         # 并发互斥：同 pipeline 已有运行中 run 时的策略（对所有触发方式生效）。
@@ -409,6 +416,13 @@ async def run(
                         error=skip_reason,
                     )
                     logger.warning("run skipped: %s", skip_reason)
+                    # 并发放弃同样发 skipped 事件（error 携带在跑的 run 编号）
+                    try:
+                        notification_manager.emit_run_event(
+                            "skipped", pipeline_run, pipeline, trigger
+                        )
+                    except Exception:
+                        _logger.warning("Failed to emit skipped event", exc_info=True)
                     return pipeline_run
 
         # 进入 RUNNING

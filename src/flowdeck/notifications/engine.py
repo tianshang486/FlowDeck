@@ -178,7 +178,7 @@ class RuleManager:
     # ------------------------------------------------------------------
 
     def emit_run_event(self, event: str, run, pipeline, trigger=None) -> None:
-        """run 结束事件（succeeded/failed/timeout），异步分发到匹配规则。"""
+        """run 结束事件（succeeded/failed/timeout/skipped），异步分发到匹配规则。"""
         context = {
             "pipeline_id": run.pipeline_id,
             "pipeline_name": pipeline.name if pipeline is not None else None,

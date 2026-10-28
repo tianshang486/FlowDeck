@@ -10,6 +10,8 @@ EVENT_DESCRIPTIONS = {
     "failed": "任务失败",
     "timeout": "任务超时",
     "missed": "任务漏跑",
+    "skipped": "任务跳过",
+    "alert": "业务告警",
 }
 
 _TIME_FORMAT = "%Y-%m-%d %H:%M:%S"

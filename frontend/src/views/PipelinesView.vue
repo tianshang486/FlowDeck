@@ -745,31 +745,31 @@ function onRowClick(pipeline: PipelineListItem): void {
 }
 
 .col-pipeline {
-  width: 180px;
+  width: 168px;
 }
 
 .col-desc {
-  width: 300px;
+  width: 480px;
 }
 
 .col-status {
-  width: 150px;
+  width: 136px;
 }
 
 .col-last {
-  width: 110px;
+  width: 244px;
 }
 
 .col-next {
-  width: 96px;
+  width: 92px;
 }
 
 .col-triggers {
-  width: auto;
+  width: 240px;
 }
 
 .col-actions {
-  width: 176px;
+  width: 168px;
 }
 
 .pl-table__row {
@@ -863,6 +863,7 @@ function onRowClick(pipeline: PipelineListItem): void {
 .cell-last__time {
   font-size: 12px;
   color: var(--text);
+  white-space: nowrap;
 }
 
 .cell-last__duration {

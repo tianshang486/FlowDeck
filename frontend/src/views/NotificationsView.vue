@@ -52,15 +52,19 @@ const EVENT_TONES: Record<string, EventTone> = {
   succeeded: 'success',
   timeout: 'warning',
   missed: 'info',
+  skipped: 'info',
+  alert: 'warning',
 }
 
-const EVENT_ORDER = ['failed', 'succeeded', 'timeout', 'missed']
+const EVENT_ORDER = ['failed', 'alert', 'succeeded', 'skipped', 'timeout', 'missed']
 
 const EVENT_LABEL_KEYS: Record<string, string> = {
   failed: 'notifications.eventFailed',
   succeeded: 'notifications.eventSucceeded',
   timeout: 'notifications.eventTimeout',
   missed: 'notifications.eventMissed',
+  skipped: 'notifications.eventSkipped',
+  alert: 'notifications.eventAlert',
 }
 
 const TEMPLATE_LABEL_KEYS: Record<string, string> = {

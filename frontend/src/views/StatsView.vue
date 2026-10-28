@@ -136,9 +136,16 @@ const totalSucceeded = computed(() =>
 
 const totalFailed = computed(() => daily.value.reduce((sum, item) => sum + item.failed, 0))
 
+/** 周期内跳过数（老后端 daily 无 skipped 字段时回退 0） */
+const totalSkipped = computed(() =>
+  daily.value.reduce((sum, item) => sum + (item.skipped ?? 0), 0),
+)
+
 const successRate = computed(() => {
-  if (totalRuns.value === 0) return '—'
-  return `${Math.round((totalSucceeded.value / totalRuns.value) * 100)}`
+  // 分母排除 skipped：跳过是主动放弃，不算失败，计入会把成功率往 0 拉
+  const finished = totalRuns.value - totalSkipped.value
+  if (finished <= 0) return '—'
+  return `${Math.round((totalSucceeded.value / finished) * 100)}`
 })
 
 const durations = computed(() =>

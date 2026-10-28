@@ -7,7 +7,7 @@ class NotificationRuleSchema(BaseModel):
     """通知规则（yaml 配置与 UI 共用的 schema）。"""
 
     name: str
-    events: List[Literal["failed", "succeeded", "timeout", "missed"]]
+    events: List[Literal["failed", "succeeded", "timeout", "missed", "skipped", "alert"]]
     pipeline_pattern: str = ""
     """pipeline id 的正则匹配，空字符串匹配全部"""
     webhook_url: str = ""

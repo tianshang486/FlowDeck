@@ -163,7 +163,11 @@ const today = computed(() => summary.value?.today ?? null)
 const successRate = computed(() => {
   const bucket = today.value
   if (!bucket || bucket.total === 0) return '—'
-  return `${Math.round((bucket.succeeded / bucket.total) * 100)}`
+  // 成功率分母排除 skipped：跳过是主动放弃（暂停/并发放弃等），既非成功也非失败，
+  // 计入分母会把成功率往 0 拉（大量暂停时尤其失真）
+  const finished = bucket.total - bucket.skipped
+  if (finished <= 0) return '—'
+  return `${Math.round((bucket.succeeded / finished) * 100)}`
 })
 
 const todayTrend = computed(() => {

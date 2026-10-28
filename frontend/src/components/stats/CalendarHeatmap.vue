@@ -32,6 +32,7 @@ interface Cell {
   total: number
   succeeded: number
   failed: number
+  skipped: number
   level: number
   inRange: boolean
 }
@@ -68,6 +69,7 @@ const weeks = computed<Cell[][]>(() => {
       total,
       succeeded: stat?.succeeded ?? 0,
       failed: stat?.failed ?? 0,
+      skipped: stat?.skipped ?? 0,
       level,
       inRange: key >= dateKey(start),
     })
@@ -119,7 +121,9 @@ function cellStyle(cell: Cell): Record<string, string> {
 
 function cellTitle(cell: Cell): string {
   if (cell.total === 0) return t('stats.noRunsOn', { date: cell.date })
-  const rate = Math.round((cell.succeeded / cell.total) * 100)
+  // 成功率分母排除 skipped：跳过不算失败
+  const finished = Math.max(0, cell.total - (cell.skipped ?? 0))
+  const rate = finished > 0 ? Math.round((cell.succeeded / finished) * 100) : 0
   return t('stats.cellTitle', { date: cell.date, total: cell.total, rate, failed: cell.failed })
 }
 

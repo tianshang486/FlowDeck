@@ -488,6 +488,8 @@ export default {
     eventSucceeded: 'Succeeded',
     eventTimeout: 'Timeout',
     eventMissed: 'Missed',
+    eventSkipped: 'Skipped',
+    eventAlert: 'Business alert',
     templateJson: 'Generic JSON',
     templateWecomText: 'WeCom text',
     templateWecomMarkdown: 'WeCom Markdown',

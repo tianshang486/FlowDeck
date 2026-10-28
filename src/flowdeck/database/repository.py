@@ -466,6 +466,15 @@ def pipeline_stats(pipeline_id: str, days: int = 90) -> Dict[str, Any]:
                         else_=0,
                     )
                 ).label("failed"),
+                func.sum(
+                    case(
+                        (
+                            models.PipelineRun.status == PipelineRunStatus.SKIPPED.value,
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ).label("skipped"),
                 func.avg(models.PipelineRun.duration).label("avg_duration"),
             )
             .filter(
@@ -483,6 +492,7 @@ def pipeline_stats(pipeline_id: str, days: int = 90) -> Dict[str, Any]:
                 "total": row.total,
                 "succeeded": row.succeeded or 0,
                 "failed": row.failed or 0,
+                "skipped": row.skipped or 0,
                 "avg_duration": (
                     round(row.avg_duration, 3) if row.avg_duration is not None else None
                 ),

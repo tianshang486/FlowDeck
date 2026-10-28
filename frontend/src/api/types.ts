@@ -75,6 +75,7 @@ export interface PipelineDailyStat {
   total: number
   succeeded: number
   failed: number
+  skipped: number
   avg_duration: number | null
 }
 
