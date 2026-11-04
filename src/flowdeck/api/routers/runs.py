@@ -1,6 +1,7 @@
 """runs 路由：运行列表/详情/日志 JSONL/任务输出数据/重跑与断点续跑。"""
 
 import json
+from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, HTTPException, Query
@@ -15,8 +16,20 @@ from flowdeck.storage import get_logs_filename, read_task_data
 router = APIRouter(prefix="/runs", tags=["Runs"])
 
 
-def _serialize_run(run) -> Dict[str, Any]:
-    return {
+def _error_summary(error: Any, limit: int = 200) -> Optional[str]:
+    """错误摘要：traceback 取最后一行（异常类型与消息），否则截断。"""
+    if not isinstance(error, str) or not error:
+        return None
+    lines = [line for line in error.strip().splitlines() if line.strip()]
+    if len(lines) >= 2 and len(lines[-1]) <= limit:
+        return lines[-1]
+    return error if len(error) <= limit else error[:limit] + "…"
+
+
+def _serialize_run(
+    run, failure: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    data = {
         "id": run.id,
         "pipeline_id": run.pipeline_id,
         "trigger_id": run.trigger_id,
@@ -28,6 +41,11 @@ def _serialize_run(run) -> Dict[str, Any]:
         "source_run_id": run.source_run_id,
         "error": run.error,
     }
+    if failure is not None:
+        data["failed_task_id"] = failure.get("failed_task_id")
+        data["failed_task_error"] = _error_summary(failure.get("failed_task_error"))
+        data["rerun_count"] = failure.get("rerun_count", 0)
+    return data
 
 
 def _serialize_task_run(task_run) -> Dict[str, Any]:
@@ -46,16 +64,34 @@ def _serialize_task_run(task_run) -> Dict[str, Any]:
 def list_runs(
     pipeline_id: Optional[str] = None,
     status: Optional[PipelineRunStatus] = None,
+    since_hours: Optional[int] = Query(default=None, ge=1, le=24 * 365),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=200),
 ):
+    """运行列表。since_hours 为相对当前时间的窗口（如 24 / 168），
+    用于「最近报错」页按时间窗口过滤；失败 run 额外返回首个失败任务
+    与已重跑次数（failed_task_id / failed_task_error / rerun_count）。"""
+    since = (
+        datetime.now() - timedelta(hours=since_hours) if since_hours else None
+    )
     runs, total = repository.list_runs(
         pipeline_id=pipeline_id or None,
         status=status,
         page=page,
         page_size=page_size,
+        since=since,
     )
-    return {"items": [_serialize_run(run) for run in runs], "total": total}
+
+    failures = repository.get_run_failure_details(
+        [run.id for run in runs if run.status == PipelineRunStatus.FAILED.value]
+    )
+    return {
+        "items": [
+            _serialize_run(run, failures.get(run.id))
+            for run in runs
+        ],
+        "total": total,
+    }
 
 
 @router.get("/{run_id}")

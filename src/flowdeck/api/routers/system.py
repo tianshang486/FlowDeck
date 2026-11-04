@@ -11,6 +11,7 @@
 import json
 import re
 from datetime import datetime, timedelta
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
@@ -112,6 +113,10 @@ class SystemSettingsUpdate(BaseModel):
 
     smtp: Optional[SmtpConfigInput] = None
     """SMTP 邮件配置（email 通知渠道的总开关）；即时生效。None = 不修改该项。"""
+
+    base_url: Optional[str] = None
+    """通知链接站点基地址（如 http://192.168.1.20:8657）；空串 = 清除配置。
+    None = 不修改该项。"""
 
 
 _DISPLAY_TZ_OPTIONS = {"server", "utc", "browser"}
@@ -266,6 +271,29 @@ def _auth_summary() -> dict:
     return {"enabled": False, "username": None, "has_password": False, "source": "none"}
 
 
+def _validate_base_url(raw: str) -> str:
+    """校验并规范化通知站点基地址（空串 = 清除配置）。
+
+    只接受 http/https 绝对地址，去掉尾部斜杠；带 query/fragment 的地址
+    会让拼接出的运行链接错位，直接拒绝。
+    """
+    value = (raw or "").strip()
+    if not value:
+        return ""
+    parsed = urlsplit(value)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise HTTPException(
+            status_code=422,
+            detail="站点基地址必须以 http:// 或 https:// 开头并包含主机名"
+            "（如 http://192.168.1.20:8657）",
+        )
+    if parsed.query or parsed.fragment:
+        raise HTTPException(
+            status_code=422, detail="站点基地址不能包含 ? 或 #（仅填到端口/路径前缀即可）"
+        )
+    return value.rstrip("/")
+
+
 @router.get("/settings")
 def get_system_settings():
     return {
@@ -273,11 +301,16 @@ def get_system_settings():
         "display_tz": repository.get_setting(repository.SETTING_DISPLAY_TZ) or "server",
         "expected_utc_offset": repository.get_expected_utc_offset(),
         "allowed_origins": repository.get_allowed_origins(),
+        "base_url": repository.get_base_url(),
+        "learned_origin": repository.get_learned_origin(),
+        "effective_base_url": repository.get_effective_base_url(),
+        "base_url_source": repository.get_base_url_source(),
         "auth": _auth_summary(),
         "smtp": _smtp_summary(),
         "startup_config": {
             "database_url": _mask_db_url(settings.database_url),
             "storage_dir": settings.storage_dir,
+            "trust_proxy_headers": settings.trust_proxy_headers,
         },
     }
 
@@ -315,6 +348,10 @@ def update_system_settings(body: SystemSettingsUpdate):
         _save_auth_config(body.auth)
     if body.smtp is not None:
         _save_smtp_config(body.smtp)
+    if body.base_url is not None:
+        repository.set_setting(
+            repository.SETTING_BASE_URL, _validate_base_url(body.base_url)
+        )
     return get_system_settings()
 
 

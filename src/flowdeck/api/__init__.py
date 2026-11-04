@@ -13,6 +13,7 @@
 引用已不存在的 chunk。
 """
 
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -50,6 +51,9 @@ from .routers import (
 )
 
 API_PREFIX = "/api"
+_logger = logging.getLogger(__name__)
+
+_FORWARDED_HEADERS = ("x-forwarded-proto", "x-forwarded-host")
 
 _STATIC_DIR = Path(__file__).resolve().parent.parent / "static"  # 包根目录：src/flowdeck/static
 _INDEX_FILE = _STATIC_DIR / "index.html"
@@ -79,6 +83,48 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+def _origin_from_request(request: Request) -> str:
+    """从请求推断站点 origin（供通知链接自动学习）。
+
+    - 默认（trust_proxy_headers=False）：不采信任何 X-Forwarded-*；
+      携带转发头的请求直接跳过（避免客户端伪造头污染已学到的地址）；
+    - 开启信任：优先 X-Forwarded-Proto / X-Forwarded-Host，缺省回落到
+      请求 scheme 与 Host 头；
+    - 返回 ``scheme://host``；非法/本机地址由 repository 侧统一过滤。
+    """
+    headers = request.headers
+    has_forwarded = any(name in headers for name in _FORWARDED_HEADERS)
+
+    if has_forwarded and not settings.trust_proxy_headers:
+        return ""
+
+    if has_forwarded:
+        proto = (headers.get("x-forwarded-proto") or "").split(",")[0].strip()
+        host = (headers.get("x-forwarded-host") or "").split(",")[0].strip()
+        proto = proto or request.url.scheme
+        host = host or headers.get("host", "")
+    else:
+        proto = request.url.scheme
+        host = headers.get("host", "")
+
+    return f"{proto}://{host}" if proto and host else ""
+
+
+@app.middleware("http")
+async def _learn_site_origin(request: Request, call_next):
+    """记录最近一次面板/接口访问的 origin，用于通知链接自动推断。
+
+    学习失败绝不影响请求本身；相同值不会重复写库（见 repository）。
+    """
+    try:
+        origin = _origin_from_request(request)
+        if origin:
+            repository.record_learned_origin(origin)
+    except Exception:
+        _logger.debug("学习站点 origin 失败", exc_info=True)
+    return await call_next(request)
 
 # 认证依赖：业务路由统一挂载（include_router 时注入），/api/health 与 WS 免认证
 auth_dep = get_auth_dependency()

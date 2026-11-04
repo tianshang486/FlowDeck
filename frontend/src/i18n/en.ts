@@ -47,6 +47,7 @@ export default {
 
   nav: {
     dashboard: 'Dashboard',
+    failures: 'Recent failures',
     pipelines: 'Pipelines',
     uiTasks: 'SQL Tasks',
     downtime: 'Downtime',
@@ -73,6 +74,7 @@ export default {
 
   routes: {
     dashboard: 'Dashboard',
+    failures: 'Recent Failures',
     pipelines: 'Pipelines',
     pipelineDetail: 'Pipeline Detail',
     stats: 'Run Stats',
@@ -200,9 +202,28 @@ export default {
     originsHint: 'One origin per line (scheme://host[:port], * for all); a restart is required after saving.',
     originsInvalid: 'Invalid origin format (expected scheme://host[:port] or *)',
     originsSaved: 'CORS origins saved (effective after restart)',
+    baseUrlLabel: 'Site URL (optional manual override)',
+    baseUrlHint:
+      'Leave empty by default: the system automatically uses the most recent panel access address (accessing via 127.0.0.1 / localhost never overwrites a learned LAN address). Fill this only if auto-detection is wrong; a manual value takes priority. Clearing it falls back to auto-detection.',
+    baseUrlPlaceholder: 'http://192.168.1.20:8657 (empty = auto-detect)',
+    baseUrlInvalid:
+      'Base URL must start with http:// or https:// and must not contain ? or #',
+    baseUrlSaved: 'Manual override saved (effective for the next notification)',
+    baseUrlCleared: 'Manual override cleared; falling back to auto-detected address',
+    baseUrlEffectiveLabel: 'Effective notification link address',
+    baseUrlSourceLabel: 'Source',
+    baseUrlEffectiveValue: 'Effective URL',
+    baseUrlSourceManual: 'Manual',
+    baseUrlSourceAuto: 'Auto-detected',
+    baseUrlSourceNone: 'Not determined',
+    baseUrlNone: 'Not determined (notifications will use a relative path with a note)',
+    baseUrlLearned: 'Last auto-detected value: {url} (changes with subsequent access)',
     startupLabel: 'Startup Config (read-only)',
     startupDbUrl: 'Database URL',
     startupStorageDir: 'Storage dir',
+    startupTrustProxy: 'Trust X-Forwarded-* headers',
+    startupTrustProxyOn: 'Enabled (reverse-proxy mode)',
+    startupTrustProxyOff: 'Disabled (client forwarding headers are ignored)',
     authTitle: 'Basic Auth',
     authDesc: 'Enable HTTP Basic auth for all business APIs; takes effect immediately (health and log WS always exempt)',
     authEnable: 'Enable Basic auth',
@@ -851,5 +872,31 @@ export default {
     emptyDesc:
       'Create one: pick a date range and scope; scheduled fires inside the range will be skipped automatically.',
     loadFailed: 'Failed to load downtime calendar',
+  },
+
+  failures: {
+    title: 'Recent Failures',
+    subtitle:
+      'All failed runs across pipelines, newest first. Click any row to open the run detail.',
+    window24h: '24 hours',
+    window7d: '7 days',
+    allPipelines: 'All pipelines',
+    colPipeline: 'Pipeline',
+    colTrigger: 'Trigger',
+    colTime: 'Failed at',
+    colTask: 'Failed task',
+    colError: 'Error summary',
+    colReruns: 'Reruns',
+    rerunTimes: '{n} times',
+    rerunNone: 'Not rerun',
+    noTask: '—',
+    openRun: 'Open run detail',
+    reasonRerun: 'Rerun',
+    reasonBackfill: 'Backfill',
+    reasonMissed: 'Missed',
+    loadFailed: 'Failed to load recent failures',
+    emptyTitle: 'No failed runs',
+    emptyDesc:
+      'No failures in this time window. Try another window or pipeline filter.',
   },
 }

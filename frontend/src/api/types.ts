@@ -128,6 +128,10 @@ export interface Run {
   source_run_id?: number | null
   input_params?: Record<string, unknown> | string | null
   error: string | null
+  /** 最近报错页补充字段（仅 status=failed 的列表项返回） */
+  failed_task_id?: string | null
+  failed_task_error?: string | null
+  rerun_count?: number
 }
 
 /** 任务级运行记录（详情内嵌） */
@@ -152,6 +156,8 @@ export interface RunDetail extends Run {
 export interface RunsQuery {
   pipeline_id?: string
   status?: RunStatus
+  /** 相对当前时间的窗口（小时），如 24 / 168（7 天） */
+  since_hours?: number
   page?: number
   page_size?: number
 }
@@ -564,6 +570,8 @@ export interface StartupConfig {
   /** 连接串已脱敏（密码段替换为 ***） */
   database_url: string
   storage_dir: string
+  /** 是否信任 X-Forwarded-* 转发头（FLOWDECK_TRUST_PROXY_HEADERS） */
+  trust_proxy_headers: boolean
 }
 
 /** GET/PUT /api/system/settings 响应 */
@@ -574,6 +582,14 @@ export interface SystemSettings {
   expected_utc_offset: string
   /** CORS 允许来源（保存后需重启生效） */
   allowed_origins: string[]
+  /** 通知链接站点基地址（手工覆盖；空串 = 未手工配置） */
+  base_url: string
+  /** 最近一次访问自动学到的站点 origin（空串 = 尚未学到） */
+  learned_origin: string
+  /** 当前生效地址：手工配置 > 自动推断 > 空串（相对路径） */
+  effective_base_url: string
+  /** 生效地址来源 */
+  base_url_source: 'manual' | 'auto' | 'none'
   auth: AuthSettingsInfo
   /** SMTP 邮件配置状态（email 通知渠道的总开关，密码永不回显） */
   smtp: SmtpSettingsInfo
@@ -608,6 +624,8 @@ export interface SystemSettingsUpdate {
   display_tz?: 'server' | 'utc' | 'browser'
   expected_utc_offset?: string
   allowed_origins?: string[]
+  /** 通知链接站点基地址（空串 = 清除配置） */
+  base_url?: string
   auth?: { enabled: boolean; username?: string; password?: string }
   smtp?: SmtpConfigUpdate
 }

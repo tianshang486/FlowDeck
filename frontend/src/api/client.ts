@@ -298,6 +298,7 @@ export function getRuns(query: RunsQuery = {}, signal?: AbortSignal): Promise<Ru
     query: {
       pipeline_id: query.pipeline_id,
       status: query.status,
+      since_hours: query.since_hours,
       page: query.page,
       page_size: query.page_size,
     },

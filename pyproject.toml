@@ -1,6 +1,6 @@
 [project]
 name = "flowdeck"
-version = "0.2.0"
+version = "0.2.1"
 description = "APScheduler 的现代化前台：FastAPI + Vue3，plombery 的完美替代（兼容其 Python API）"
 requires-python = ">=3.10"
 dependencies = [

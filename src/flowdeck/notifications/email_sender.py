@@ -25,8 +25,12 @@ _logger = logging.getLogger(__name__)
 
 
 def _send_sync(cfg: dict, recipients: list, subject: str, body: str) -> None:
-    """同步 SMTP 发送；任何异常向上抛出，由调用方决定处理方式。"""
-    msg = MIMEText(body, "plain", "utf-8")
+    """同步 SMTP 发送；任何异常向上抛出，由调用方决定处理方式。
+
+    正文按 HTML 发送：通知内容里的运行详情链接需要可点击（未配置站点
+    基地址时模板给出相对路径并显式提示，不会渲染成错误链接）。
+    """
+    msg = MIMEText(body, "html", "utf-8")
     msg["Subject"] = Header(subject, "utf-8")
     from_addr = cfg["from_addr"]
     msg["From"] = formataddr((str(Header("FlowDeck", "utf-8")), from_addr))

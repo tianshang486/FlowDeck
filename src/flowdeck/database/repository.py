@@ -4,8 +4,10 @@
 """
 
 import json
+import threading
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple, Union
+from urllib.parse import urlsplit
 
 from sqlalchemy import case, func, inspect, text
 
@@ -177,6 +179,7 @@ def list_runs(
     page: int = 1,
     page_size: int = 20,
     order_desc: bool = True,
+    since: Optional[datetime] = None,
 ) -> Tuple[List[models.PipelineRun], int]:
     with SessionLocal() as db:
         query = db.query(models.PipelineRun)
@@ -185,6 +188,8 @@ def list_runs(
             query = query.filter(models.PipelineRun.pipeline_id == pipeline_id)
         if status:
             query = query.filter(models.PipelineRun.status == _status_value(status))
+        if since:
+            query = query.filter(models.PipelineRun.start_time >= since)
 
         total = query.count()
 
@@ -211,6 +216,65 @@ def list_failed_recent(limit: int = 10) -> List[models.PipelineRun]:
             .order_by(models.PipelineRun.id.desc())
             .limit(limit)
             .all()
+        )
+
+
+def get_run_failure_details(run_ids: List[int]) -> Dict[int, Dict[str, Any]]:
+    """批量补充失败 run 信息（最近报错页用）：
+
+    - ``failed_task_id`` / ``failed_task_error``：该 run 第一个失败任务；
+    - ``rerun_count``：以该 run 为来源的后续重跑次数（source_run_id 指向它）。
+    """
+    if not run_ids:
+        return {}
+
+    with SessionLocal() as db:
+        failed_rows = (
+            db.query(models.TaskRun)
+            .filter(
+                models.TaskRun.run_id.in_(run_ids),
+                models.TaskRun.status == PipelineRunStatus.FAILED.value,
+            )
+            .order_by(models.TaskRun.id.asc())
+            .all()
+        )
+
+        rerun_rows = (
+            db.query(
+                models.PipelineRun.source_run_id,
+                func.count(models.PipelineRun.id),
+            )
+            .filter(models.PipelineRun.source_run_id.in_(run_ids))
+            .group_by(models.PipelineRun.source_run_id)
+            .all()
+        )
+
+    details: Dict[int, Dict[str, Any]] = {
+        run_id: {"failed_task_id": None, "failed_task_error": None, "rerun_count": 0}
+        for run_id in run_ids
+    }
+    for row in failed_rows:
+        # 只取首个失败任务（顺序执行，后续任务不会再跑）
+        if details[row.run_id]["failed_task_id"] is None:
+            details[row.run_id]["failed_task_id"] = row.task_id
+            details[row.run_id]["failed_task_error"] = row.error
+    for source_run_id, count in rerun_rows:
+        if source_run_id in details:
+            details[source_run_id]["rerun_count"] = count
+    return details
+
+
+def get_first_failed_task(run_id: int) -> Optional[models.TaskRun]:
+    """该 run 第一个失败任务（通知里定位失败任务用）；无则返回 None。"""
+    with SessionLocal() as db:
+        return (
+            db.query(models.TaskRun)
+            .filter(
+                models.TaskRun.run_id == run_id,
+                models.TaskRun.status == PipelineRunStatus.FAILED.value,
+            )
+            .order_by(models.TaskRun.id.asc())
+            .first()
         )
 
 
@@ -698,6 +762,8 @@ SETTING_EXPECTED_UTC_OFFSET = "expected_utc_offset"
 SETTING_ALLOWED_ORIGINS = "allowed_origins"
 SETTING_AUTH_CONFIG = "auth_config"
 SETTING_SMTP_CONFIG = "smtp_config"
+SETTING_BASE_URL = "base_url"
+SETTING_LEARNED_ORIGIN = "learned_origin"
 
 
 def get_setting(key: str) -> Optional[str]:
@@ -757,6 +823,138 @@ def get_allowed_origins() -> List[str]:
         except (TypeError, ValueError):
             pass  # 脏数据回落默认
     return list(settings.allowed_origins)
+
+
+def _normalize_origin(raw: str) -> str:
+    """规范化站点 origin：仅保留 http(s)://host[:port]，非法/本机/污染值返回空串。
+
+    只接受 http/https 绝对地址；拒绝带路径、query、fragment 与用户信息；
+    本机回环地址（localhost / 127.0.0.0/8 / 0.0.0.0 / ::1）不记录，避免
+    用本机访问把通知链接写坏。
+    """
+    value = (raw or "").strip()
+    if not value:
+        return ""
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() not in ("http", "https"):
+        return ""
+    if not parsed.netloc or parsed.username or parsed.password:
+        return ""
+    if parsed.query or parsed.fragment or parsed.path not in ("", "/"):
+        return ""
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return ""
+    if (
+        host == "localhost"
+        or host == "0.0.0.0"
+        or host == "::1"
+        or host.startswith("127.")
+    ):
+        return ""
+    return f"{parsed.scheme.lower()}://{parsed.netloc}"
+
+
+def get_base_url() -> str:
+    """手工配置的通知站点基地址（DB app_settings，可选覆盖）。
+
+    允许带路径前缀（如 http://host/flowdeck），仅拒绝非 http(s)、无主机、
+    带 query/fragment 的值；未配置或非法时返回空串，回落到自动推断值。
+    """
+    try:
+        raw = get_setting(SETTING_BASE_URL)
+    except Exception:
+        raw = None
+
+    value = (raw or "").strip().rstrip("/")
+    if not value:
+        return ""
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return ""
+    if (
+        parsed.scheme.lower() not in ("http", "https")
+        or not parsed.netloc
+        or parsed.query
+        or parsed.fragment
+    ):
+        return ""
+    return value
+
+
+# 自动学到的 origin 缓存：避免每个请求都读库，也避免相同值反复写库。
+# 进程内单例；多进程部署时各进程仅在值变化时写一次，不会刷爆库。
+_learned_lock = threading.Lock()
+_learned_cache = ""
+_learned_loaded = False
+
+
+def _get_learned_cached() -> str:
+    """读取缓存中的自动 origin；首次调用从 DB 加载并校验（调用方需持锁）。"""
+    global _learned_cache, _learned_loaded
+
+    if not _learned_loaded:
+        try:
+            raw = get_setting(SETTING_LEARNED_ORIGIN)
+        except Exception:
+            raw = None
+        _learned_cache = _normalize_origin(raw or "")
+        _learned_loaded = True
+    return _learned_cache
+
+
+def get_learned_origin() -> str:
+    """自动学到的站点 origin；未学到时返回空串。"""
+    with _learned_lock:
+        return _get_learned_cached()
+
+
+def record_learned_origin(raw: str) -> str:
+    """记录最近一次访问的站点 origin，返回最终生效的自动值。
+
+    - 非法/本机地址直接忽略（不写库）；
+    - 与缓存相同则不写库；
+    - 加锁串行化「比较 + 写入」，避免并发请求重复写。
+    """
+    global _learned_cache, _learned_loaded
+
+    origin = _normalize_origin(raw)
+    if not origin:
+        return ""
+
+    with _learned_lock:
+        current = _get_learned_cached()
+        if origin == current:
+            return current
+        try:
+            set_setting(SETTING_LEARNED_ORIGIN, origin)
+        except Exception:
+            # 学习失败不影响请求本身，保留旧值等下次再试
+            return current
+        _learned_cache = origin
+        _learned_loaded = True
+        return origin
+
+
+def get_effective_base_url() -> str:
+    """通知链接最终使用的基地址：手工配置 > 自动推断 > 空串（相对路径）。"""
+    manual = get_base_url()
+    if manual:
+        return manual
+    return get_learned_origin()
+
+
+def get_base_url_source() -> str:
+    """生效地址来源：manual（手工指定）/ auto（自动推断）/ none（未确定）。"""
+    if get_base_url():
+        return "manual"
+    if get_learned_origin():
+        return "auto"
+    return "none"
 
 
 def get_auth_config() -> Optional[Dict[str, Any]]:

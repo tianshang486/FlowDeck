@@ -217,8 +217,13 @@ const svcLoading = ref(true)
 const svcError = ref<string | null>(null)
 const offsetInput = ref<string>('')
 const originsInput = ref<string>('')
+const baseUrlInput = ref<string>('')
+const learnedOrigin = ref<string>('')
+const effectiveBaseUrl = ref<string>('')
+const baseUrlSource = ref<'manual' | 'auto' | 'none'>('none')
 const savingOffset = ref(false)
 const savingOrigins = ref(false)
+const savingBaseUrl = ref(false)
 const startupConfig = ref<StartupConfig | null>(null)
 
 const authEnabled = ref(false)
@@ -235,6 +240,10 @@ async function loadServiceConfig(): Promise<void> {
     const s = await getSystemSettings()
     offsetInput.value = s.expected_utc_offset
     originsInput.value = s.allowed_origins.join('\n')
+    baseUrlInput.value = s.base_url
+    learnedOrigin.value = s.learned_origin
+    effectiveBaseUrl.value = s.effective_base_url
+    baseUrlSource.value = s.base_url_source
     startupConfig.value = s.startup_config
     authEnabled.value = s.auth.enabled
     authUsername.value = s.auth.username ?? ''
@@ -292,6 +301,47 @@ async function saveOrigins(): Promise<void> {
     toast.error((error as Error).message || t('common.operationFailed'))
   } finally {
     savingOrigins.value = false
+  }
+}
+
+/* 通知链接站点基地址：每台机器各自配置（存本机 SQLite 的 app_settings） */
+const BASE_URL_RE = /^https?:\/\/[^\s?#]+/
+const baseUrlValid = computed(() => {
+  const value = baseUrlInput.value.trim()
+  return !value || BASE_URL_RE.test(value)
+})
+
+const baseUrlSourceLabel = computed(() => {
+  if (baseUrlSource.value === 'manual') return t('settings.baseUrlSourceManual')
+  if (baseUrlSource.value === 'auto') return t('settings.baseUrlSourceAuto')
+  return t('settings.baseUrlSourceNone')
+})
+
+const baseUrlSourceTone = computed(() => {
+  if (baseUrlSource.value === 'manual') return 'fd-tag--success'
+  if (baseUrlSource.value === 'auto') return 'fd-tag--info'
+  return 'fd-tag--neutral'
+})
+
+async function saveBaseUrl(): Promise<void> {
+  if (!baseUrlValid.value) {
+    toast.error(t('settings.baseUrlInvalid'))
+    return
+  }
+  savingBaseUrl.value = true
+  try {
+    const saved = await updateSystemSettings({ base_url: baseUrlInput.value.trim() })
+    baseUrlInput.value = saved.base_url
+    learnedOrigin.value = saved.learned_origin
+    effectiveBaseUrl.value = saved.effective_base_url
+    baseUrlSource.value = saved.base_url_source
+    toast.success(
+      saved.base_url ? t('settings.baseUrlSaved') : t('settings.baseUrlCleared'),
+    )
+  } catch (error) {
+    toast.error((error as Error).message || t('common.operationFailed'))
+  } finally {
+    savingBaseUrl.value = false
   }
 }
 
@@ -740,6 +790,48 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
             <p class="data-block__hint">{{ t('settings.originsHint') }}</p>
           </div>
 
+          <div class="svc-block">
+            <span class="data-block__label">{{ t('settings.baseUrlEffectiveLabel') }}</span>
+            <div class="storage-stat">
+              <span class="storage-stat__key">{{ t('settings.baseUrlSourceLabel') }}</span>
+              <span class="storage-stat__value">
+                <span id="base-url-source" class="fd-tag" :class="baseUrlSourceTone">
+                  {{ baseUrlSourceLabel }}
+                </span>
+              </span>
+            </div>
+            <div class="storage-stat">
+              <span class="storage-stat__key">{{ t('settings.baseUrlEffectiveValue') }}</span>
+              <span class="storage-stat__value">
+                <code
+                  id="effective-base-url"
+                  :class="{ 'base-url-none': !effectiveBaseUrl }"
+                >{{ effectiveBaseUrl || t('settings.baseUrlNone') }}</code>
+              </span>
+            </div>
+            <p v-if="learnedOrigin" class="data-block__hint">
+              {{ t('settings.baseUrlLearned', { url: learnedOrigin }) }}
+            </p>
+
+            <label class="data-block__label" for="base-url-input">
+              {{ t('settings.baseUrlLabel') }}
+            </label>
+            <div class="retention-row">
+              <input
+                id="base-url-input"
+                v-model="baseUrlInput"
+                class="fd-input fd-input--surface fd-input--mono offset-input base-url-input"
+                :class="{ 'retention-input--invalid': !baseUrlValid }"
+                type="text"
+                :placeholder="t('settings.baseUrlPlaceholder')"
+              />
+              <Btn variant="primary" :loading="savingBaseUrl" @click="saveBaseUrl">
+                {{ t('common.save') }}
+              </Btn>
+            </div>
+            <p class="data-block__hint">{{ t('settings.baseUrlHint') }}</p>
+          </div>
+
           <div class="svc-block svc-block--readonly">
             <span class="data-block__label">{{ t('settings.startupLabel') }}</span>
             <div class="storage-stat">
@@ -749,6 +841,14 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
             <div class="storage-stat">
               <span class="storage-stat__key">{{ t('settings.startupStorageDir') }}</span>
               <span class="storage-stat__value">{{ startupConfig?.storage_dir ?? '—' }}</span>
+            </div>
+            <div class="storage-stat">
+              <span class="storage-stat__key">{{ t('settings.startupTrustProxy') }}</span>
+              <span class="storage-stat__value">
+                {{ startupConfig?.trust_proxy_headers
+                  ? t('settings.startupTrustProxyOn')
+                  : t('settings.startupTrustProxyOff') }}
+              </span>
             </div>
           </div>
         </template>
@@ -1287,6 +1387,14 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
   padding: 7px 12px;
   color: var(--text-strong);
   font-size: 13px;
+}
+
+.base-url-input {
+  width: 320px;
+}
+
+.base-url-none {
+  color: var(--text-secondary);
 }
 
 .origins-input {

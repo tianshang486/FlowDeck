@@ -176,6 +176,13 @@ class Settings(BaseSettings):
     retention_days: int = 90
     expected_utc_offset: str = "+08:00"
     """调度时区防漂移：服务器实际 UTC 偏移与该值不符时，启动日志与 /api/health 显式告警。"""
+    trust_proxy_headers: bool = False
+    """是否信任 X-Forwarded-Proto / X-Forwarded-Host（默认关闭）。
+
+    FlowDeck 会用最近一次面板访问的地址自动推断通知链接基地址；只有部署在
+    反向代理之后、且由代理写入这些头时才应开启（FLOWDECK_TRUST_PROXY_HEADERS=true），
+    否则不采信任何客户端可伪造的转发头。
+    """
     auth: Optional[AuthSettings] = None
     datasources: Dict[str, Union[str, DatasourceSpec]] = {}
     """数据源表（名称 → 模板 DatasourceSpec 或自定义连接串字符串），

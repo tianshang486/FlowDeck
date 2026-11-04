@@ -178,7 +178,14 @@ class RuleManager:
     # ------------------------------------------------------------------
 
     def emit_run_event(self, event: str, run, pipeline, trigger=None) -> None:
-        """run 结束事件（succeeded/failed/timeout/skipped），异步分发到匹配规则。"""
+        """run 结束事件（succeeded/failed/timeout/skipped），异步分发到匹配规则。
+
+        通知内容附带该次运行的详情链接：基地址取 DB 设置项 base_url，
+        未配置时 run_url 退化为相对路径（由模板显式提示，不生成错误链接）。
+        失败/超时事件额外定位首个失败任务。
+        """
+        from flowdeck.database import repository
+
         context = {
             "pipeline_id": run.pipeline_id,
             "pipeline_name": pipeline.name if pipeline is not None else None,
@@ -190,6 +197,23 @@ class RuleManager:
             "duration_seconds": run.duration,
             "error": run.error,
         }
+
+        if run.id is not None:
+            base_url = repository.get_effective_base_url()
+            context["base_url"] = base_url
+            context["run_url"] = (
+                f"{base_url}/runs/{run.id}" if base_url else f"/runs/{run.id}"
+            )
+
+        if event in ("failed", "timeout"):
+            try:
+                failed_task = repository.get_first_failed_task(run.id)
+            except Exception:
+                failed_task = None
+            if failed_task is not None:
+                context["failed_task_id"] = failed_task.task_id
+                context["failed_task_error"] = failed_task.error
+
         self._emit(event, context)
 
     def emit_custom(self, event: str, context: dict) -> None:

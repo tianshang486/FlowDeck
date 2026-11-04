@@ -10,6 +10,12 @@ const routes: RouteRecordRaw[] = [
     meta: { titleKey: 'routes.dashboard' },
   },
   {
+    path: '/failures',
+    name: 'failures',
+    component: () => import('../views/RecentFailuresView.vue'),
+    meta: { titleKey: 'routes.failures' },
+  },
+  {
     path: '/pipelines',
     name: 'pipelines',
     component: () => import('../views/PipelinesView.vue'),

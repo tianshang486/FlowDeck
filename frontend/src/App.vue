@@ -36,6 +36,12 @@ const navItems: NavItem[] = [
     icon: 'gauge',
   },
   {
+    labelKey: 'nav.failures',
+    to: '/failures',
+    match: (path) => path.startsWith('/failures'),
+    icon: 'alert',
+  },
+  {
     labelKey: 'nav.pipelines',
     to: '/pipelines',
     match: (path) => path.startsWith('/pipelines') || path.startsWith('/runs'),
@@ -179,6 +185,20 @@ onMounted(async () => {
             <path d="M4.5 17.5 A 8.5 8.5 0 1 1 19.5 17.5" />
             <path d="M12 13.5 L 15.5 9.5" />
             <circle cx="12" cy="14.5" r="1.6" />
+          </svg>
+          <svg
+            v-else-if="item.icon === 'alert'"
+            class="nav-item__icon"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.7"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path d="M12 3.5 L21 20 H3 Z" />
+            <path d="M12 9.5 V 14" />
+            <circle cx="12" cy="17" r="0.9" fill="currentColor" stroke="none" />
           </svg>
           <svg
             v-else-if="item.icon === 'flow'"
