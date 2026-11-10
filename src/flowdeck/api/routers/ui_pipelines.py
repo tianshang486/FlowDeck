@@ -86,6 +86,18 @@ class UIPipelineInput(BaseModel):
     concurrency: Optional[str] = "skip"
     """并发策略：parallel / skip（默认）/ cancel_previous"""
     enabled: bool = True
+    notify_enabled: bool = False
+    """执行成功后把结果直发企业微信机器人（与「通知规则」的状态通知相互独立）"""
+    notify_webhook: Optional[str] = None
+    """企业微信群机器人 webhook 地址（只给本任务用）"""
+    notify_format: str = "auto"
+    """消息格式：auto（结构化结果用 markdown）/ markdown / text"""
+    notify_template: Optional[str] = None
+    """通知正文模板（支持 ${占位符}；空 = 内置标准版式）"""
+    notify_empty_policy: str = "ignore"
+    """结果为空时：ignore = 不发送；warn = 发送空结果告警"""
+    notify_image_enabled: bool = True
+    """表格类结果转图片发送（默认开启；图片不可用时自动退回文字）"""
 
 
 def _fail(detail: str) -> None:
@@ -113,6 +125,16 @@ def _validate_input(data: UIPipelineInput) -> None:
 
     if (data.concurrency or "skip") not in ("parallel", "skip", "cancel_previous"):
         _fail("并发策略必须是 parallel / skip / cancel_previous 之一")
+
+    if (data.notify_format or "auto") not in ("auto", "markdown", "text"):
+        _fail("通知格式必须是 auto / markdown / text 之一")
+    if (data.notify_empty_policy or "ignore") not in ("ignore", "warn"):
+        _fail("空结果策略必须是 ignore / warn 之一")
+    notify_webhook = (data.notify_webhook or "").strip()
+    if notify_webhook and not notify_webhook.startswith(("http://", "https://")):
+        _fail("企业微信机器人 webhook 必须是 http(s) 地址")
+    if data.notify_enabled and not notify_webhook:
+        _fail("启用结果通知时必须填写企业微信机器人 webhook")
 
     if data.task_type in SQL_TASK_TYPES:
         if not data.sql_text.strip():
@@ -217,6 +239,12 @@ def _row_to_fields(data: UIPipelineInput) -> Dict[str, Any]:
         "retry_delay": data.retry_delay,
         "concurrency": data.concurrency or "skip",
         "enabled": data.enabled,
+        "notify_enabled": data.notify_enabled,
+        "notify_webhook": (data.notify_webhook or "").strip() or None,
+        "notify_format": data.notify_format or "auto",
+        "notify_template": (data.notify_template or "").strip() or None,
+        "notify_empty_policy": data.notify_empty_policy or "ignore",
+        "notify_image_enabled": data.notify_image_enabled,
     }
 
 
@@ -239,6 +267,14 @@ def _serialize_row(row) -> Dict[str, Any]:
         "retry_delay": row.retry_delay,
         "concurrency": row.concurrency or "skip",
         "enabled": row.enabled,
+        "notify_enabled": bool(row.notify_enabled),
+        "notify_webhook": row.notify_webhook or "",
+        "notify_format": row.notify_format or "auto",
+        "notify_template": row.notify_template or "",
+        "notify_empty_policy": row.notify_empty_policy or "ignore",
+        "notify_image_enabled": (
+            True if row.notify_image_enabled is None else bool(row.notify_image_enabled)
+        ),
         "updated_at": row.updated_at,
         "registered": orchestrator.get_pipeline(row.id) is not None,
     }

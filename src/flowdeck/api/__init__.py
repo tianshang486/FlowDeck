@@ -48,6 +48,7 @@ from .routers import (
     system,
     ui_pipelines,
     ui_task_tools,
+    webhooks,
 )
 
 API_PREFIX = "/api"
@@ -139,6 +140,9 @@ app.include_router(
 )
 app.include_router(
     notifications.router, prefix=API_PREFIX, dependencies=[Depends(auth_dep)]
+)
+app.include_router(
+    webhooks.router, prefix=API_PREFIX, dependencies=[Depends(auth_dep)]
 )
 app.include_router(
     ui_pipelines.router, prefix=API_PREFIX, dependencies=[Depends(auth_dep)]

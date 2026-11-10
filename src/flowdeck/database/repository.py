@@ -99,6 +99,12 @@ def _migrate_schema(engine) -> None:
             ("request_json", "TEXT"),
             ("param_defs_json", "TEXT"),
             ("concurrency", "VARCHAR"),
+            ("notify_enabled", "BOOLEAN"),
+            ("notify_webhook", "TEXT"),
+            ("notify_format", "VARCHAR"),
+            ("notify_template", "TEXT"),
+            ("notify_empty_policy", "VARCHAR"),
+            ("notify_image_enabled", "BOOLEAN"),
         ]
         missing = [(name, ddl) for name, ddl in pending if name not in columns]
         if missing:
@@ -753,6 +759,67 @@ def delete_rule(rule_id: int) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# WebhookRobots（企业微信群机器人注册表）
+# ---------------------------------------------------------------------------
+
+
+def list_robots() -> List[models.WebhookRobot]:
+    with SessionLocal() as db:
+        return db.query(models.WebhookRobot).order_by(models.WebhookRobot.name.asc()).all()
+
+
+def get_robot_by_name(name: str) -> Optional[models.WebhookRobot]:
+    with SessionLocal() as db:
+        return db.query(models.WebhookRobot).filter(models.WebhookRobot.name == name).first()
+
+
+def upsert_robot(
+    name: str, url: str, note: str = ""
+) -> Tuple[models.WebhookRobot, bool]:
+    """按名 upsert 机器人，返回 (robot, created)。导入 webhooks.yaml 等场景复用。"""
+    with SessionLocal() as db:
+        robot = db.query(models.WebhookRobot).filter(models.WebhookRobot.name == name).first()
+        created = robot is None
+        if robot is None:
+            robot = models.WebhookRobot(name=name, url=url, note=note)
+            db.add(robot)
+        else:
+            robot.url = url
+            if note:
+                robot.note = note
+        db.commit()
+        db.refresh(robot)
+        return robot, created
+
+
+def update_robot(
+    robot_id: int, name: str, url: str, note: str = ""
+) -> Optional[models.WebhookRobot]:
+    """按 id 更新机器人（字段全量覆盖，支持改名与清空备注）。"""
+    with SessionLocal() as db:
+        robot = db.get(models.WebhookRobot, robot_id)
+        if robot is None:
+            return None
+        robot.name = name
+        robot.url = url
+        robot.note = note
+        db.commit()
+        db.refresh(robot)
+        return robot
+
+
+def delete_robot(robot_id: int) -> bool:
+    with SessionLocal() as db:
+        deleted = (
+            db.query(models.WebhookRobot)
+            .filter(models.WebhookRobot.id == robot_id)
+            .delete(synchronize_session=False)
+        )
+        db.commit()
+        return deleted > 0
+
+
+# ---------------------------------------------------------------------------
 # AppSettings（运行时键值设置）
 # ---------------------------------------------------------------------------
 
@@ -1019,6 +1086,12 @@ _UI_PIPELINE_FIELDS = (
     "retry_delay",
     "concurrency",
     "enabled",
+    "notify_enabled",
+    "notify_webhook",
+    "notify_format",
+    "notify_template",
+    "notify_empty_policy",
+    "notify_image_enabled",
 )
 
 

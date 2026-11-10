@@ -3,7 +3,13 @@
    （视图与 components/uitasks/* 之间传递 reactive 对象）
    ============================================================ */
 
-import type { HttpRequestSpec, ParamDef, UiTaskType } from '../../api/types'
+import type {
+  HttpRequestSpec,
+  ParamDef,
+  UiNotifyEmptyPolicy,
+  UiNotifyFormat,
+  UiTaskType,
+} from '../../api/types'
 
 /** 调度类型：仅手动 / cron 多时刻 / 固定间隔 / 一次性 */
 export type SchedType = 'none' | 'cron' | 'interval' | 'date'
@@ -16,8 +22,21 @@ export interface ExtractPayload {
   extra_texts: string[]
 }
 
+/** 结果直发通知配置（SQL 弹窗与 Python 编辑页共用 NotifySettings） */
+export interface NotifyState {
+  /** 执行成功后把结果直发企业微信机器人（企业微信「群机器人」webhook） */
+  notifyEnabled: boolean
+  notifyWebhook: string
+  notifyFormat: UiNotifyFormat
+  /** 通知正文模板（空 = 内置标准版式；支持 ${占位符}） */
+  notifyTemplate: string
+  notifyEmptyPolicy: UiNotifyEmptyPolicy
+  /** 表格类结果转图片发送（企微 markdown 不支持表格）；默认开启 */
+  notifyImageEnabled: boolean
+}
+
 /** 任务元信息 + 调度 + 动态参数（与任务类型无关的公共区块） */
-export interface EditorMetaState {
+export interface EditorMetaState extends NotifyState {
   id: string
   name: string
   description: string

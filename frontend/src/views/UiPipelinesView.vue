@@ -36,6 +36,8 @@ import BackfillModal from '../components/BackfillModal.vue'
 import TagRadioGroup from '../components/TagRadioGroup.vue'
 import SchedulingFields from '../components/SchedulingFields.vue'
 import TaskTypeMenu from '../components/uitasks/TaskTypeMenu.vue'
+import NotifySettings from '../components/uitasks/NotifySettings.vue'
+import type { NotifyState } from '../components/uitasks/types'
 
 const router = useRouter()
 const appStore = useAppStore()
@@ -189,6 +191,11 @@ function toInput(row: UiPipeline, enabled: boolean): UiPipelineInput {
     retry_delay: row.retry_delay,
     concurrency: (row.concurrency as 'parallel' | 'skip' | 'cancel_previous') ?? 'skip',
     enabled,
+    notify_enabled: row.notify_enabled,
+    notify_webhook: row.notify_webhook,
+    notify_format: row.notify_format,
+    notify_template: row.notify_template,
+    notify_empty_policy: row.notify_empty_policy,
   }
 }
 
@@ -235,7 +242,7 @@ interface ParamRow {
 /** 调度类型：仅手动 / cron 多时刻 / 固定间隔 / 一次性 */
 type SchedType = 'none' | 'cron' | 'interval' | 'date'
 
-interface TaskFormState {
+interface TaskFormState extends NotifyState {
   id: string
   name: string
   description: string
@@ -285,6 +292,12 @@ const emptyForm = (): TaskFormState => ({
   retry_delay: 0,
   concurrency: 'skip',
   enabled: true,
+  notifyEnabled: false,
+  notifyWebhook: '',
+  notifyFormat: 'auto',
+  notifyTemplate: '',
+  notifyEmptyPolicy: 'ignore',
+  notifyImageEnabled: true,
 })
 
 const form = reactive<TaskFormState>(emptyForm())
@@ -355,6 +368,12 @@ function openEdit(row: UiPipeline): void {
   form.retry_delay = row.retry_delay
   form.concurrency = (row.concurrency as 'parallel' | 'skip' | 'cancel_previous') ?? 'skip'
   form.enabled = row.enabled
+  form.notifyEnabled = row.notify_enabled
+  form.notifyWebhook = row.notify_webhook
+  form.notifyFormat = row.notify_format
+  form.notifyTemplate = row.notify_template
+  form.notifyEmptyPolicy = row.notify_empty_policy
+  form.notifyImageEnabled = row.notify_image_enabled
   formOpen.value = true
 }
 
@@ -470,6 +489,12 @@ async function submitForm(): Promise<void> {
       retry_delay: Math.max(0, form.retry_delay ?? 0),
       concurrency: form.concurrency,
       enabled: form.enabled,
+      notify_enabled: form.notifyEnabled,
+      notify_webhook: form.notifyWebhook.trim() || null,
+      notify_format: form.notifyFormat,
+      notify_template: form.notifyTemplate.trim() || null,
+      notify_empty_policy: form.notifyEmptyPolicy,
+      notify_image_enabled: form.notifyImageEnabled,
     }
     if (editing.value) {
       await updateUiPipeline(editing.value.id, input)
@@ -751,6 +776,14 @@ async function confirmDelete(): Promise<void> {
         <!-- 调度 + 超时/重试：与全屏编辑器共用的 SchedulingFields -->
         <SchedulingFields :state="form" />
 
+        <!-- 结果直发企微：与任务状态通知规则相互独立 -->
+        <NotifySettings
+          :state="form"
+          :task-type="form.task_type"
+          :task-name="form.name"
+          :task-id="form.id"
+        />
+
         <div class="form__field form__field--row">
           <span class="form__label">{{ t('uitasks.fieldEnabled') }}</span>
           <ToggleSwitch v-model="form.enabled" />
@@ -808,6 +841,7 @@ async function confirmDelete(): Promise<void> {
 }
 
 .task-table {
+  width: 100%;
   table-layout: fixed;
   min-width: 1020px;
 }

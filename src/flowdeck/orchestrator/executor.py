@@ -113,6 +113,28 @@ def _store_task_output(run_id: int, task_id: str, result: Any, logger) -> None:
         logger.warning("Can't store the output of task %s", task_id, exc_info=True)
 
 
+def _notify_task_result(pipeline_run, task, result, task_start: datetime) -> None:
+    """任务成功后按任务配置把结果直发企微（未配置 / YAML 任务为空操作）。
+
+    补数 run 会逐日执行，避免一次回填刷屏，补数期间不发结果通知。
+    """
+    if getattr(pipeline_run, "reason", None) == "backfill":
+        return
+    try:
+        # 延迟 import：保持 executor 与本模块无环，与 notifications.engine 约定一致
+        from flowdeck.notifications.task_result import notify_task_result
+
+        notify_task_result(
+            pipeline_run.pipeline_id,
+            task.id,
+            result,
+            task_start,
+            pipeline_run.id,
+        )
+    except Exception:
+        _logger.warning("Failed to notify task result for %s", task.id, exc_info=True)
+
+
 def _finish_task_run(task_run_id, task_start: datetime, status, error=None):
     duration = (datetime.now() - task_start).total_seconds()
     try:
@@ -287,6 +309,10 @@ async def _run_all_tasks(
 
         _store_task_output(pipeline_run.id, task.id, result, logger)
         _finish_task_run(task_run.id, task_start, PipelineRunStatus.SUCCEEDED)
+        # 图片渲染是纯 CPU 的重活，放线程池里跑，避免阻塞事件循环上的调度与接口响应
+        await asyncio.to_thread(
+            _notify_task_result, pipeline_run, task, result, task_start
+        )
         flowing_data = result
 
 

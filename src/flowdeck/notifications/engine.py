@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import re
+import threading
 from datetime import datetime, timedelta
 from typing import Any, Coroutine, Dict, List
 
@@ -57,6 +58,59 @@ async def _send(webhook_url: str, payload: Dict[str, Any]) -> None:
                 )
     except Exception:
         _logger.warning("Failed to send notification to %s", webhook_url, exc_info=True)
+
+
+async def _send_many(webhook_url: str, payloads: list) -> None:
+    """按顺序逐条投递（图片需先于正文到达，避免「见上图」出现在图之前）。"""
+    async with httpx.AsyncClient() as client:
+        for payload in payloads:
+            try:
+                response = await client.post(webhook_url, json=payload, timeout=10)
+                if response.status_code >= 300:
+                    _logger.warning(
+                        "Notification webhook %s returned HTTP %s",
+                        webhook_url,
+                        response.status_code,
+                    )
+            except Exception:
+                _logger.warning(
+                    "Failed to send notification to %s", webhook_url, exc_info=True
+                )
+
+
+def send_webhook(webhook_url: str, payload: Dict[str, Any]) -> None:
+    """fire-and-forget 投递单条 webhook（任务结果直发等场景复用，失败只记 warning）。
+
+    有运行中的事件循环（正常调度）时走 create_task；无循环的同步上下文
+    （脚本 / 测试 / CLI）退化为后台线程自建 loop，仍然不阻塞调用方。
+    """
+
+    def _run_in_thread() -> None:
+        asyncio.run(_send(webhook_url, payload))
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        threading.Thread(target=_run_in_thread, daemon=True).start()
+        return
+    _spawn(_send(webhook_url, payload))
+
+
+def send_webhooks(webhook_url: str, payloads: list) -> None:
+    """fire-and-forget 投递多条 webhook，保证发送顺序（图片在前、正文在后）。"""
+    payloads = [item for item in payloads if item]
+    if not payloads:
+        return
+
+    def _run_in_thread() -> None:
+        asyncio.run(_send_many(webhook_url, payloads))
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        threading.Thread(target=_run_in_thread, daemon=True).start()
+        return
+    _spawn(_send_many(webhook_url, payloads))
 
 
 def _row_to_schema(row) -> NotificationRuleSchema:

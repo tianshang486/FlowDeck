@@ -728,6 +728,7 @@ function onRowClick(pipeline: PipelineListItem): void {
 
 /* ---------------- 表格 ---------------- */
 .pl-table {
+  width: 100%;
   table-layout: fixed;
   font-size: 13px;
 }
@@ -748,9 +749,7 @@ function onRowClick(pipeline: PipelineListItem): void {
   width: 168px;
 }
 
-.col-desc {
-  width: 480px;
-}
+/* 描述列（col-desc）不定宽，吸收剩余宽度；窄窗口时收缩、省略号截断 */
 
 .col-status {
   width: 136px;

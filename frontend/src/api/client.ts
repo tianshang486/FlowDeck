@@ -38,6 +38,9 @@ import type {
   TriggerDisabledResult,
   TriggerNextRuns,
   UiHttpTestResult,
+  UiNotifyEmptyPolicy,
+  UiNotifyFormat,
+  UiNotifyTestResult,
   UiPipeline,
   UiPipelineInput,
   UiPreviewResult,
@@ -45,6 +48,10 @@ import type {
   UiRenderResult,
   UiParamExtractResult,
   UiTaskType,
+  WebhookImportResult,
+  WebhookRobot,
+  WebhookRobotInput,
+  WebhookRobotsPage,
 } from './types'
 
 const API_BASE = '/api'
@@ -520,6 +527,20 @@ export function testUiPython(body: {
   return request<UiPythonTestResult>('/ui-pipelines/python/test', { method: 'POST', body })
 }
 
+/** 发送一条样例结果到企微机器人（联调 webhook 与正文版式；失败也 200 + ok:false） */
+export function testUiNotify(body: {
+  task_type: UiTaskType
+  task_name?: string | null
+  task_id?: string | null
+  webhook: string
+  format: UiNotifyFormat
+  template?: string | null
+  empty_policy: UiNotifyEmptyPolicy
+  image_enabled?: boolean
+}): Promise<UiNotifyTestResult> {
+  return request<UiNotifyTestResult>('/ui-pipelines/notify/test', { method: 'POST', body })
+}
+
 /** 按用声明：从任务主体提取参数建议（AST / 正则，只解析不执行） */
 export function extractUiParams(body: {
   task_type: UiTaskType
@@ -591,6 +612,35 @@ export function updateNotificationRule(
 export function deleteNotificationRule(id: number): Promise<void> {
   return request<void>(`/notifications/${encodeURIComponent(String(id))}`, {
     method: 'DELETE',
+  })
+}
+
+/* ---------------- Webhook 机器人注册表 ---------------- */
+
+export function getWebhookRobots(signal?: AbortSignal): Promise<WebhookRobotsPage> {
+  return request<WebhookRobotsPage>('/webhooks', { signal })
+}
+
+export function createWebhookRobot(input: WebhookRobotInput): Promise<WebhookRobot> {
+  return request<WebhookRobot>('/webhooks', { method: 'POST', body: input })
+}
+
+export function updateWebhookRobot(id: number, input: WebhookRobotInput): Promise<WebhookRobot> {
+  return request<WebhookRobot>(`/webhooks/${encodeURIComponent(String(id))}`, {
+    method: 'PUT',
+    body: input,
+  })
+}
+
+export function deleteWebhookRobot(id: number): Promise<void> {
+  return request<void>(`/webhooks/${encodeURIComponent(String(id))}`, { method: 'DELETE' })
+}
+
+/** 导入 webhooks.yaml 文本（群名 + token/URL），按名 upsert */
+export function importWebhookRobots(yamlText: string): Promise<WebhookImportResult> {
+  return request<WebhookImportResult>('/webhooks/import', {
+    method: 'POST',
+    body: { yaml: yamlText },
   })
 }
 

@@ -36,6 +36,7 @@ import { useThemeStore } from '../stores/theme'
 import { useToast } from '../components/Toast'
 import PageHeader from '../components/PageHeader.vue'
 import Card from '../components/Card.vue'
+import WebhookRobotsCard from '../components/WebhookRobotsCard.vue'
 import Spinner from '../components/Spinner.vue'
 import Btn from '../components/Btn.vue'
 import ToggleSwitch from '../components/notifications/ToggleSwitch.vue'
@@ -651,15 +652,15 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
           <div class="data-grid">
             <!-- 保留策略 -->
             <div class="data-block">
-              <label class="data-block__label" for="retention-input">
+              <label class="fd-label" for="retention-input">
                 {{ t('settings.retentionLabel') }}
               </label>
-              <div class="retention-row">
+              <div class="inline-row">
                 <input
                   id="retention-input"
                   v-model="retentionInput"
                   class="fd-input fd-input--surface fd-input--mono retention-input"
-                  :class="{ 'retention-input--invalid': !retentionValid }"
+                  :class="{ 'input--invalid': !retentionValid }"
                   type="number"
                   min="0"
                   step="1"
@@ -669,12 +670,12 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
                   {{ t('common.save') }}
                 </Btn>
               </div>
-              <p class="data-block__hint">{{ t('settings.retentionHint') }}</p>
+              <p class="fd-hint">{{ t('settings.retentionHint') }}</p>
             </div>
 
             <!-- 存储占用 -->
             <div class="data-block">
-              <span class="data-block__label">{{ t('settings.storageTitle') }}</span>
+              <span class="fd-label">{{ t('settings.storageTitle') }}</span>
               <div class="storage-stats">
                 <div class="storage-stat">
                   <span class="storage-stat__key">{{ t('settings.storageLogs') }}</span>
@@ -715,12 +716,12 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
 
             <!-- 删除 N 天前数据（DB 与文件同步清理） -->
             <div class="data-block">
-              <span class="data-block__label">{{ t('settings.cleanupDaysLabel') }}</span>
-              <div class="cleanup-row">
+              <span class="fd-label">{{ t('settings.cleanupDaysLabel') }}</span>
+              <div class="inline-row">
                 <input
                   v-model="cleanupDays"
                   class="fd-input fd-input--surface fd-input--mono cleanup-input"
-                  :class="{ 'retention-input--invalid': !cleanupDaysValid }"
+                  :class="{ 'input--invalid': !cleanupDaysValid }"
                   type="number"
                   min="1"
                   step="1"
@@ -732,7 +733,7 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
                   {{ cleaningAll ? t('settings.cleaning') : t('settings.cleanupAllBtn') }}
                 </Btn>
               </div>
-              <p class="data-block__hint">{{ t('settings.cleanupDaysHint') }}</p>
+              <p class="fd-hint">{{ t('settings.cleanupDaysHint') }}</p>
             </div>
           </div>
         </template>
@@ -751,15 +752,15 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
         </div>
         <template v-else>
           <div class="svc-block">
-            <label class="data-block__label" for="offset-input">
+            <label class="fd-label" for="offset-input">
               {{ t('settings.offsetLabel') }}
             </label>
-            <div class="retention-row">
+            <div class="inline-row">
               <input
                 id="offset-input"
                 v-model="offsetInput"
                 class="fd-input fd-input--surface fd-input--mono offset-input"
-                :class="{ 'retention-input--invalid': !offsetValid }"
+                :class="{ 'input--invalid': !offsetValid }"
                 type="text"
                 placeholder="+08:00"
               />
@@ -767,31 +768,31 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
                 {{ t('common.save') }}
               </Btn>
             </div>
-            <p class="data-block__hint">{{ t('settings.offsetHint') }}</p>
+            <p class="fd-hint">{{ t('settings.offsetHint') }}</p>
           </div>
 
           <div class="svc-block">
-            <label class="data-block__label" for="origins-input">
+            <label class="fd-label" for="origins-input">
               {{ t('settings.originsLabel') }}
             </label>
             <textarea
               id="origins-input"
               v-model="originsInput"
               class="fd-input fd-input--surface fd-input--mono origins-input"
-              :class="{ 'retention-input--invalid': !originsValid }"
+              :class="{ 'input--invalid': !originsValid }"
               rows="4"
               spellcheck="false"
             />
-            <div class="retention-row">
+            <div class="inline-row">
               <Btn variant="primary" :loading="savingOrigins" @click="saveOrigins">
                 {{ t('common.save') }}
               </Btn>
             </div>
-            <p class="data-block__hint">{{ t('settings.originsHint') }}</p>
+            <p class="fd-hint">{{ t('settings.originsHint') }}</p>
           </div>
 
           <div class="svc-block">
-            <span class="data-block__label">{{ t('settings.baseUrlEffectiveLabel') }}</span>
+            <span class="fd-label">{{ t('settings.baseUrlEffectiveLabel') }}</span>
             <div class="storage-stat">
               <span class="storage-stat__key">{{ t('settings.baseUrlSourceLabel') }}</span>
               <span class="storage-stat__value">
@@ -809,19 +810,19 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
                 >{{ effectiveBaseUrl || t('settings.baseUrlNone') }}</code>
               </span>
             </div>
-            <p v-if="learnedOrigin" class="data-block__hint">
+            <p v-if="learnedOrigin" class="fd-hint">
               {{ t('settings.baseUrlLearned', { url: learnedOrigin }) }}
             </p>
 
-            <label class="data-block__label" for="base-url-input">
+            <label class="fd-label" for="base-url-input">
               {{ t('settings.baseUrlLabel') }}
             </label>
-            <div class="retention-row">
+            <div class="inline-row">
               <input
                 id="base-url-input"
                 v-model="baseUrlInput"
                 class="fd-input fd-input--surface fd-input--mono offset-input base-url-input"
-                :class="{ 'retention-input--invalid': !baseUrlValid }"
+                :class="{ 'input--invalid': !baseUrlValid }"
                 type="text"
                 :placeholder="t('settings.baseUrlPlaceholder')"
               />
@@ -829,11 +830,11 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
                 {{ t('common.save') }}
               </Btn>
             </div>
-            <p class="data-block__hint">{{ t('settings.baseUrlHint') }}</p>
+            <p class="fd-hint">{{ t('settings.baseUrlHint') }}</p>
           </div>
 
           <div class="svc-block svc-block--readonly">
-            <span class="data-block__label">{{ t('settings.startupLabel') }}</span>
+            <span class="fd-label">{{ t('settings.startupLabel') }}</span>
             <div class="storage-stat">
               <span class="storage-stat__key">{{ t('settings.startupDbUrl') }}</span>
               <span class="storage-stat__value">{{ startupConfig?.database_url ?? '—' }}</span>
@@ -857,11 +858,11 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
       <!-- ======== Basic 认证 ======== -->
       <Card :title="t('settings.authTitle')" :subtitle="t('settings.authDesc')" padded>
         <div class="svc-block">
-          <div class="auth-toggle-row">
+          <div class="inline-row">
             <ToggleSwitch v-model="authEnabled" />
-            <span class="auth-toggle-row__label">{{ t('settings.authEnable') }}</span>
+            <span class="inline-row__label">{{ t('settings.authEnable') }}</span>
           </div>
-          <div class="retention-row">
+          <div class="inline-row">
             <input
               v-model="authUsername"
               class="fd-input fd-input--surface auth-input"
@@ -870,7 +871,7 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
               autocomplete="off"
             />
           </div>
-          <div class="retention-row">
+          <div class="inline-row">
             <input
               v-model="authPassword"
               class="fd-input fd-input--surface auth-input"
@@ -879,22 +880,22 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
               autocomplete="new-password"
             />
           </div>
-          <div class="retention-row">
+          <div class="inline-row">
             <Btn variant="primary" :loading="savingAuth" @click="saveAuth">
               {{ t('common.save') }}
             </Btn>
           </div>
-          <p class="data-block__hint">
+          <p class="fd-hint">
             {{ authEnabled ? t('settings.authBrowserNote') : t('settings.authOpenNote') }}
           </p>
-          <p v-if="authSource === 'yaml'" class="data-block__hint">
+          <p v-if="authSource === 'yaml'" class="fd-hint">
             {{ t('settings.authSourceYaml') }}
           </p>
         </div>
       </Card>
     </section>
 
-    <section class="grid-1 grid-2--below">
+    <section class="grid-2 grid-2--below">
       <!-- ======== SMTP 邮件（email 通知渠道总开关） ======== -->
       <Card
         :title="t('settings.smtpTitle')"
@@ -902,9 +903,9 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
         padded
       >
         <div class="svc-block">
-          <div class="auth-toggle-row">
+          <div class="inline-row">
             <ToggleSwitch v-model="smtpEnabled" />
-            <span class="auth-toggle-row__label">{{ t('settings.smtpEnable') }}</span>
+            <span class="inline-row__label">{{ t('settings.smtpEnable') }}</span>
             <span
               class="fd-tag"
               :class="smtpEnabled ? 'fd-tag--success' : 'fd-tag--neutral'"
@@ -916,7 +917,7 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
           <template v-if="smtpEnabled">
             <div class="smtp-grid">
               <label class="smtp-field">
-                <span class="data-block__label">{{ t('settings.smtpHost') }}</span>
+                <span class="fd-label">{{ t('settings.smtpHost') }}</span>
                 <input
                   v-model="smtpHost"
                   class="fd-input fd-input--surface auth-input smtp-input"
@@ -925,7 +926,7 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
                 />
               </label>
               <label class="smtp-field">
-                <span class="data-block__label">{{ t('settings.smtpPort') }}</span>
+                <span class="fd-label">{{ t('settings.smtpPort') }}</span>
                 <input
                   v-model="smtpPort"
                   class="fd-input fd-input--surface auth-input auth-input--sm"
@@ -936,7 +937,7 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
                 />
               </label>
               <label class="smtp-field">
-                <span class="data-block__label">{{ t('settings.smtpSecurity') }}</span>
+                <span class="fd-label">{{ t('settings.smtpSecurity') }}</span>
                 <select v-model="smtpSecurity" class="fd-input fd-input--surface auth-input">
                   <option value="ssl">{{ t('settings.smtpSecuritySsl') }}</option>
                   <option value="starttls">{{ t('settings.smtpSecurityStarttls') }}</option>
@@ -947,7 +948,7 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
 
             <div class="smtp-grid">
               <label class="smtp-field">
-                <span class="data-block__label">{{ t('settings.smtpUsername') }}</span>
+                <span class="fd-label">{{ t('settings.smtpUsername') }}</span>
                 <input
                   v-model="smtpUsername"
                   class="fd-input fd-input--surface auth-input smtp-input"
@@ -957,7 +958,7 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
                 />
               </label>
               <label class="smtp-field">
-                <span class="data-block__label">{{ t('settings.smtpPassword') }}</span>
+                <span class="fd-label">{{ t('settings.smtpPassword') }}</span>
                 <input
                   v-model="smtpPassword"
                   class="fd-input fd-input--surface auth-input smtp-input"
@@ -967,7 +968,7 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
                 />
               </label>
               <label class="smtp-field">
-                <span class="data-block__label">{{ t('settings.smtpFrom') }}</span>
+                <span class="fd-label">{{ t('settings.smtpFrom') }}</span>
                 <input
                   v-model="smtpFrom"
                   class="fd-input fd-input--surface auth-input smtp-input"
@@ -978,7 +979,7 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
             </div>
           </template>
 
-          <div class="retention-row">
+          <div class="inline-row">
             <Btn variant="primary" :loading="savingSmtp" @click="saveSmtp">
               {{ t('common.save') }}
             </Btn>
@@ -994,9 +995,12 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
               </Btn>
             </template>
           </div>
-          <p class="data-block__hint">{{ t('settings.smtpHint') }}</p>
+          <p class="fd-hint">{{ t('settings.smtpHint') }}</p>
         </div>
       </Card>
+
+      <!-- ======== 企微机器人注册表（卡片 + 弹窗，自包含组件） ======== -->
+      <WebhookRobotsCard />
     </section>
 
     <section class="grid-1 grid-2--below">
@@ -1268,35 +1272,25 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
   gap: 10px;
 }
 
-.data-block__label {
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  color: var(--text-muted);
-  text-transform: uppercase;
-}
-
-.data-block__hint {
-  font-size: 12px;
-  line-height: 1.7;
-  color: var(--text-faint);
-}
-
-.retention-row {
+/* 通用行布局（开关行 / 输入行共用） */
+.inline-row {
   display: flex;
   align-items: center;
   gap: 10px;
 }
 
+.inline-row__label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-strong);
+}
+
 /* 尺寸微调：底子在 .fd-input（styles/shared.css） */
 .retention-input {
   width: 110px;
-  padding: 7px 12px;
-  color: var(--text-strong);
-  font-size: 13px;
 }
 
-.retention-input--invalid {
+.input--invalid {
   border-color: var(--danger);
 }
 
@@ -1355,12 +1349,6 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
   color: var(--warning);
 }
 
-.cleanup-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
 .cleanup-input {
   width: 90px;
 }
@@ -1384,9 +1372,6 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
 
 .offset-input {
   width: 120px;
-  padding: 7px 12px;
-  color: var(--text-strong);
-  font-size: 13px;
 }
 
 .base-url-input {
@@ -1405,23 +1390,8 @@ const STACK = ['FastAPI', 'APScheduler', 'Vue 3', 'SQLite']
   line-height: 1.7;
 }
 
-.auth-toggle-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.auth-toggle-row__label {
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--text-strong);
-}
-
 .auth-input {
   width: 220px;
-  padding: 7px 12px;
-  color: var(--text-strong);
-  font-size: 13px;
 }
 
 .auth-input--sm {

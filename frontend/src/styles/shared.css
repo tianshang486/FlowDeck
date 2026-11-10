@@ -103,3 +103,21 @@
   margin-bottom: 16px;
   align-items: start;
 }
+
+/* ---------------- 表单字段标签 / 提示文字 ----------------
+ * 「label + input + hint」是各设置/表单卡片的通用结构，
+ * 此前在 6+ 个文件里重复定义（data-block__*、form__*、notify__* 等），
+ * 按本文件约定上提；各文件可用同名局部类覆盖微调。 */
+.fd-label {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  text-transform: uppercase;
+}
+
+.fd-hint {
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--text-faint);
+}

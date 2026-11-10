@@ -39,6 +39,7 @@ import TaskMetaForm from '../components/uitasks/TaskMetaForm.vue'
 import ApiTaskForm from '../components/uitasks/ApiTaskForm.vue'
 import PythonTaskForm from '../components/uitasks/PythonTaskForm.vue'
 import TaskTestPanel from '../components/uitasks/TaskTestPanel.vue'
+import NotifySettings from '../components/uitasks/NotifySettings.vue'
 import type { EditorMetaState, ExtractPayload } from '../components/uitasks/types'
 
 const route = useRoute()
@@ -105,6 +106,12 @@ const meta = reactive<EditorMetaState>({
   concurrency: 'skip',
   enabled: true,
   paramDefs: [],
+  notifyEnabled: false,
+  notifyWebhook: '',
+  notifyFormat: 'auto',
+  notifyTemplate: '',
+  notifyEmptyPolicy: 'ignore',
+  notifyImageEnabled: true,
 })
 
 const request = reactive<HttpRequestSpec>(defaultRequest())
@@ -210,6 +217,12 @@ function fillFromRow(row: UiPipeline): void {
   meta.retry_delay = row.retry_delay
   meta.concurrency = (row.concurrency as 'parallel' | 'skip' | 'cancel_previous') ?? 'skip'
   meta.enabled = row.enabled
+  meta.notifyEnabled = row.notify_enabled
+  meta.notifyWebhook = row.notify_webhook
+  meta.notifyFormat = row.notify_format
+  meta.notifyTemplate = row.notify_template
+  meta.notifyEmptyPolicy = row.notify_empty_policy
+  meta.notifyImageEnabled = row.notify_image_enabled
   meta.paramDefs = (row.param_defs ?? []).map((def) => ({
     name: def.name,
     default: def.default ?? '',
@@ -314,6 +327,9 @@ function validateForm(): string | null {
   } else if (!script.value.trim()) {
     return t('taskEditor.pyScriptRequired')
   }
+  if (meta.notifyEnabled && !meta.notifyWebhook.trim()) {
+    return t('uitasks.notifyWebhookRequired')
+  }
   return null
 }
 
@@ -335,6 +351,12 @@ function buildInput(): UiPipelineInput {
     concurrency: meta.concurrency,
     enabled: meta.enabled,
     param_defs: buildParamDefs(),
+    notify_enabled: meta.notifyEnabled,
+    notify_webhook: meta.notifyWebhook.trim() || null,
+    notify_format: meta.notifyFormat,
+    notify_template: meta.notifyTemplate.trim() || null,
+    notify_empty_policy: meta.notifyEmptyPolicy,
+    notify_image_enabled: meta.notifyImageEnabled,
   }
   if (taskType.value === 'http') {
     input.credential = request.auth.type === 'credential' ? credential.value || null : null
@@ -517,7 +539,15 @@ function goBack(): void {
           :request="request"
           :credentials="credentials"
         />
-        <PythonTaskForm v-else v-model="script" />
+        <template v-else>
+          <PythonTaskForm v-model="script" />
+          <NotifySettings
+            :state="meta"
+            :task-type="taskType"
+            :task-name="meta.name"
+            :task-id="meta.id"
+          />
+        </template>
       </Card>
 
       <!-- 右：预览与测试 -->

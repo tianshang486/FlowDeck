@@ -1,3 +1,9 @@
+<script lang="ts">
+/* 模块级弹窗栈：多弹窗叠加时（如管理列表上再开编辑框），ESC 只关最上层，
+   body 滚动锁也等全部关闭才释放 */
+const modalStack: symbol[] = []
+</script>
+
 <script setup lang="ts">
 import { watch, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -23,6 +29,8 @@ const emit = defineEmits<{
   close: []
 }>()
 
+const modalId = Symbol('fd-modal')
+
 /** 按下是否落在遮罩自身：仅当按下与抬起都在遮罩上才视为点击遮罩 */
 let overlayPressed = false
 
@@ -41,7 +49,17 @@ function onOverlayMouseup(event: MouseEvent) {
 }
 
 function onKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape' && props.open) emit('close')
+  if (event.key === 'Escape' && props.open && modalStack[modalStack.length - 1] === modalId) {
+    emit('close')
+  }
+}
+
+/** 从弹窗栈移除并解绑事件；栈空时才释放 body 滚动锁 */
+function detach(): void {
+  const index = modalStack.indexOf(modalId)
+  if (index !== -1) modalStack.splice(index, 1)
+  document.removeEventListener('keydown', onKeydown)
+  if (!modalStack.length) document.body.style.overflow = ''
 }
 
 watch(
@@ -49,19 +67,16 @@ watch(
   (open) => {
     if (open) {
       overlayPressed = false
+      modalStack.push(modalId)
       document.addEventListener('keydown', onKeydown)
       document.body.style.overflow = 'hidden'
     } else {
-      document.removeEventListener('keydown', onKeydown)
-      document.body.style.overflow = ''
+      detach()
     }
   },
 )
 
-onBeforeUnmount(() => {
-  document.removeEventListener('keydown', onKeydown)
-  document.body.style.overflow = ''
-})
+onBeforeUnmount(detach)
 </script>
 
 <template>

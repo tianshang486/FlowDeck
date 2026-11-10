@@ -377,6 +377,7 @@ async function confirmDelete(): Promise<void> {
 }
 
 .dt-table {
+  width: 100%;
   table-layout: fixed;
   min-width: 860px;
 }

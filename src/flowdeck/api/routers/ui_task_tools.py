@@ -16,6 +16,8 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ValidationError
 
+from flowdeck.notifications import table_image
+from flowdeck.notifications.task_result import build_test_payloads, send_test
 from flowdeck.tasks.http_executor import (
     HttpRequestSpec,
     credential_summaries,
@@ -222,3 +224,52 @@ def test_python_task(body: PythonTestInput):
     return test_python_script(
         body.script, values, "ui-task-preview", param_names(defs)
     )
+
+
+class NotifyTestInput(BaseModel):
+    task_type: str = "sql"
+    task_name: Optional[str] = None
+    task_id: Optional[str] = None
+    webhook: str
+    format: str = "auto"
+    template: Optional[str] = None
+    empty_policy: str = "ignore"
+    image_enabled: bool = True
+
+
+@router.post("/notify/test")
+async def test_notify_task(body: NotifyTestInput):
+    """按当前表单配置发送样例结果到企微机器人（联调 webhook 与正文版式）。
+
+    与正式执行共用同一套渲染函数（ADR-9：测得过 = 跑起来一样）；
+    发送失败返回 200 + ``ok: false`` + 原因，配置本身非法才是 422。
+    """
+    webhook = (body.webhook or "").strip()
+    if not webhook.startswith(("http://", "https://")):
+        _fail("请填写有效的企业微信机器人 webhook")
+    if body.format not in ("auto", "markdown", "text"):
+        _fail("通知格式必须是 auto / markdown / text 之一")
+    if body.empty_policy not in ("ignore", "warn"):
+        _fail("空结果策略必须是 ignore / warn 之一")
+
+    payloads = build_test_payloads(
+        task_type=body.task_type,
+        task_name=body.task_name or "",
+        task_id=body.task_id or "",
+        notify_format=body.format,
+        template=body.template,
+        empty_policy=body.empty_policy,
+        image_enabled=body.image_enabled,
+    )
+
+    errors = []
+    for payload in payloads:
+        outcome = await send_test(webhook, payload)
+        if not outcome["ok"]:
+            errors.append(outcome["error"])
+    return {
+        "ok": not errors,
+        "error": "；".join(str(e) for e in errors) if errors else None,
+        "payloads": payloads,
+        "image_supported": table_image.is_available(),
+    }

@@ -158,9 +158,40 @@ class UIPipeline(Base):
     skip）；cancel_previous=取消在跑的旧 run 后执行"""
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     """禁用后不注册进调度器（界面改回启用即恢复）"""
+    notify_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    """执行成功后把结果直发企业微信机器人（与通知规则的任务状态通知相互独立）"""
+    notify_webhook: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    """企业微信群机器人 webhook 地址（只给本任务用）"""
+    notify_format: Mapped[str] = mapped_column(String, default="auto")
+    """消息格式：auto = 结构化结果用 markdown / 其余 text；也可强制 markdown / text"""
+    notify_template: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    """通知正文模板（支持 ${占位符}；空 = 内置标准版式）"""
+    notify_empty_policy: Mapped[str] = mapped_column(String, default="ignore")
+    """结果为空时：ignore = 不发送；warn = 发送「执行结果为空」告警"""
+    notify_image_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    """表格类结果（SQL/存储过程）转成图片发送：企微 markdown 不支持表格，图片承载明细"""
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.now, onupdate=datetime.now
     )
+
+
+class WebhookRobot(Base):
+    """企业微信群机器人注册表：逻辑名 → webhook 地址。
+
+    通知规则 / 任务结果直发等需要 webhook 的地方可直接按名选择，
+    也可以手动粘贴地址（注册表只是「可选快捷方式」，不做强绑定）。
+    """
+
+    __tablename__ = "webhook_robots"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String, unique=True)
+    """机器人逻辑名（如 计进预警 / 工序异常），唯一"""
+    url: Mapped[str] = mapped_column(Text)
+    """webhook 地址（企微完整 URL）"""
+    note: Mapped[str] = mapped_column(String, default="")
+    """备注（用途 / 所属 pipeline 等）"""
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
 
 
 class ScheduleException(Base):

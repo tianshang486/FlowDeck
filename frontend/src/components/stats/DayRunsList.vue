@@ -99,7 +99,17 @@ function openRun(run: PipelineRunStat): void {
 }
 
 .drl__table {
+  width: 100%;
+  table-layout: fixed;
   font-size: 13px;
+}
+
+/* 固定布局下单元格超长省略号截断，不横向滚动 */
+.drl__table th,
+.drl__table td {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .drl__row {

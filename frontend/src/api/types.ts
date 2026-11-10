@@ -171,6 +171,12 @@ export interface RunsPage {
 
 export type UiTaskType = 'sql' | 'procedure' | 'http' | 'python'
 
+/** 结果直发通知的消息格式：auto = 结构化结果用 markdown、其余 text */
+export type UiNotifyFormat = 'auto' | 'markdown' | 'text'
+
+/** 结果为空时的策略：ignore = 不发送；warn = 发送空结果告警 */
+export type UiNotifyEmptyPolicy = 'ignore' | 'warn'
+
 /** GET /api/ui-pipelines 条目（含 registered 运行态标记） */
 export interface UiPipeline {
   id: string
@@ -195,6 +201,15 @@ export interface UiPipeline {
   /** 并发策略：parallel / skip（默认）/ cancel_previous */
   concurrency: string | null
   enabled: boolean
+  /** 执行成功后把结果直发企业微信机器人 */
+  notify_enabled: boolean
+  notify_webhook: string
+  notify_format: UiNotifyFormat
+  /** 通知正文模板（空 = 内置标准版式；支持 ${占位符}） */
+  notify_template: string
+  notify_empty_policy: UiNotifyEmptyPolicy
+  /** 表格类结果转图片发送（默认开启） */
+  notify_image_enabled: boolean
   updated_at: string
   registered: boolean
 }
@@ -218,6 +233,22 @@ export interface UiPipelineInput {
   retry_delay?: number
   concurrency?: string | null
   enabled?: boolean
+  notify_enabled?: boolean
+  notify_webhook?: string | null
+  notify_format?: UiNotifyFormat
+  notify_template?: string | null
+  notify_empty_policy?: UiNotifyEmptyPolicy
+  notify_image_enabled?: boolean
+}
+
+/** POST /api/ui-pipelines/notify/test（发送一条样例结果到企微机器人） */
+export interface UiNotifyTestResult {
+  ok: boolean
+  error: string | null
+  /** 本次实际发送的所有消息体（图片 + 正文），便于界面排查版式 */
+  payloads: Record<string, unknown>[]
+  /** 当前服务端能否生成结果图片（Pillow + 中文字体） */
+  image_supported: boolean
 }
 
 /* ---------------- HTTP 请求规格（request_json 的镜像） ---------------- */
@@ -511,6 +542,36 @@ export interface NotificationRuleInput {
 
 export interface NotificationRulesPage {
   rules: NotificationRule[]
+}
+
+/* ---------------- Webhook 机器人注册表 ---------------- */
+
+/** 企业微信群机器人（逻辑名 → webhook 地址，供各处按名选择） */
+export interface WebhookRobot {
+  id: number
+  name: string
+  url: string
+  note: string
+}
+
+/** POST /api/webhooks 与 PUT /api/webhooks/{id} 请求体 */
+export interface WebhookRobotInput {
+  name: string
+  url: string
+  note?: string
+}
+
+export interface WebhookRobotsPage {
+  robots: WebhookRobot[]
+}
+
+/** POST /api/webhooks/import 返回：webhooks.yaml 导入结果 */
+export interface WebhookImportResult {
+  created: string[]
+  updated: string[]
+  skipped: string[]
+  created_count: number
+  updated_count: number
 }
 
 /* ---------------- Health ---------------- */

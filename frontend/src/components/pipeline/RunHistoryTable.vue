@@ -183,9 +183,9 @@ watch(
       <thead>
         <tr>
           <th class="rh__col-status">{{ t('pipelines.colStatus') }}</th>
-          <th>{{ t('common.startTime') }}</th>
-          <th>{{ t('common.duration') }}</th>
-          <th>{{ t('detail.colReason') }}</th>
+          <th class="rh__col-start">{{ t('common.startTime') }}</th>
+          <th class="rh__col-duration">{{ t('common.duration') }}</th>
+          <th class="rh__col-reason">{{ t('detail.colReason') }}</th>
           <th>{{ t('pipelines.colTriggers') }}</th>
         </tr>
       </thead>
@@ -207,7 +207,7 @@ watch(
             </span>
           </td>
           <td>
-            <span class="rh__mono rh__mono--dim">{{ triggerText(run.trigger_id) }}</span>
+            <span class="rh__mono rh__mono--dim" :title="triggerText(run.trigger_id)">{{ triggerText(run.trigger_id) }}</span>
             <span v-if="run.status === 'failed' && run.error" class="rh__fail-dot" :title="t('detail.failDotTitle')" />
           </td>
         </tr>
@@ -295,7 +295,29 @@ watch(
 }
 
 .rh__table {
+  width: 100%;
+  table-layout: fixed;
   font-size: 13px;
+}
+
+/* 固定布局下逐列定宽；单元格超长一律省略号截断（悬停看全文），不横向滚动 */
+.rh__table th,
+.rh__table td {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.rh__col-start {
+  width: 165px;
+}
+
+.rh__col-duration {
+  width: 100px;
+}
+
+.rh__col-reason {
+  width: 120px;
 }
 
 .rh__row {

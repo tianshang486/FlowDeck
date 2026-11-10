@@ -437,7 +437,13 @@ const todayText = computed(() =>
 /* ---------- 失败榜 ---------- */
 
 .fail-table {
+  width: 100%;
   table-layout: fixed;
+}
+
+/* 兜底：任何未单独处理的单元格内容一律在列内截断，不侵入邻列 */
+.fail-table td {
+  overflow: hidden;
 }
 
 .fail-table__col-run {
@@ -458,6 +464,12 @@ const todayText = computed(() =>
 
 .fail-table__pipeline,
 .fail-table__run {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
   font-family: var(--font-mono);
   font-size: 12.5px;
   font-variant-numeric: tabular-nums;
@@ -476,18 +488,17 @@ const todayText = computed(() =>
 }
 
 .fail-table__mono {
+  display: block;
+  overflow: hidden;
   font-family: var(--font-mono);
   font-size: 12.5px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .fail-table__mono--dim {
   color: var(--text-muted);
-}
-
-.fail-table__error-cell {
-  overflow: hidden;
 }
 
 .fail-table__error {

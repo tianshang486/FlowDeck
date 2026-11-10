@@ -368,8 +368,14 @@ onMounted(() => {
 }
 
 .rf__table {
+  width: 100%;
   table-layout: fixed;
   font-size: 13px;
+}
+
+/* 兜底：任何未单独处理的单元格内容一律在列内截断，不侵入邻列 */
+.rf__table td {
+  overflow: hidden;
 }
 
 .rf__col-pipeline {
@@ -429,20 +435,22 @@ onMounted(() => {
 .rf__trigger {
   display: block;
   margin-top: 2px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   font-family: var(--font-mono);
   font-size: 11.5px;
   color: var(--text-faint);
 }
 
 .rf__mono {
+  display: block;
+  overflow: hidden;
   font-family: var(--font-mono);
   font-size: 12.5px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-}
-
-.rf__error-cell {
-  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .rf__error-text {

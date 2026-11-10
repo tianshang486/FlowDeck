@@ -12,9 +12,10 @@ import {
   deleteNotificationRule,
   getNotificationRules,
   getSystemSettings,
+  getWebhookRobots,
   updateNotificationRule,
 } from '../api/client'
-import type { NotificationRule, NotificationRuleInput } from '../api/types'
+import type { NotificationRule, NotificationRuleInput, WebhookRobot } from '../api/types'
 import { useAppStore } from '../stores/app'
 import { useToast } from '../components/Toast'
 import PageHeader from '../components/PageHeader.vue'
@@ -109,7 +110,25 @@ async function load(): Promise<void> {
 onMounted(() => {
   void load()
   void loadSmtpState()
+  // 机器人注册表：加载失败不影响主流程（下拉不出现，仍可手输地址）
+  void getWebhookRobots()
+    .then((data) => { robots.value = data.robots })
+    .catch(() => { robots.value = [] })
 })
+
+/* ---------------- 机器人注册表（可选快捷填充，手动输入保留） ---------------- */
+
+const robots = ref<WebhookRobot[]>([])
+
+/** 当前 webhook_url 是否命中某个已注册机器人（控制下拉回显） */
+const selectedRobotName = computed(
+  () => robots.value.find((r) => r.url === form.webhook_url)?.name ?? '',
+)
+
+function onPickRobot(name: string): void {
+  const robot = robots.value.find((r) => r.name === name)
+  if (robot) form.webhook_url = robot.url
+}
 
 /* ---------------- 启用开关 ---------------- */
 
@@ -496,6 +515,17 @@ async function confirmDelete(): Promise<void> {
 
         <label v-if="form.channel === 'webhook'" class="form__field">
           <span class="form__label">{{ t('notifications.fieldWebhookUrl') }} <span class="form__star">*</span></span>
+          <select
+            v-if="robots.length"
+            class="fd-input form-input"
+            :value="selectedRobotName"
+            @change="onPickRobot(($event.target as HTMLSelectElement).value)"
+          >
+            <option value="">{{ t('notifications.pickRobot') }}</option>
+            <option v-for="robot in robots" :key="robot.id" :value="robot.name">
+              {{ robot.name }}
+            </option>
+          </select>
           <input
             v-model="form.webhook_url"
             class="fd-input fd-input--mono form-input"
@@ -574,6 +604,7 @@ async function confirmDelete(): Promise<void> {
 }
 
 .rules-table {
+  width: 100%;
   table-layout: fixed;
   min-width: 980px;
 }
