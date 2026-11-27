@@ -1,0 +1,293 @@
+Mozilla Public License Version 2.0
+==================================
+
+1. Definitions
+--------------
+
+1.1. "Contributor"
+    means each individual or legal entity that creates or contributes to
+    the creation of Modifications.
+
+1.2. "Contributor Version"
+    means the combination of the Contributions of others (if any) used
+    by a Contributor and that particular Contributor's Contribution.
+
+1.3. "Contribution"
+    means Covered Software of a particular Contributor made by that
+    particular Contributor.
+
+1.4. "Covered Software"
+    means Software (modified or unmodified by either contributor) under
+    the terms of the Mozilla Public License version 2.0.
+
+1.5. "Source Code Form"
+    means the form of the work preferred for making modifications,
+    including but not limited to software source code, documentation
+    source, and configuration files.
+
+1.6. "Object Code Form"
+    means any form of a work other than Source Code Form.
+
+1.7. "Major Component"
+    means the major components (kernel, compiler, and so on) of the
+    specific operating system (if any) on which the work runs, or a
+    compiler used to produce the work, or an object code interpreter
+    used to run it.
+
+1.8. "Compilation"
+    means the aggregate of all the Covered Software in an executable or
+    object code form, as well as any modifications to it and its
+    constituent files, combined with all other software in that
+    executable or object code form.
+
+1.9. "Modifications"
+    means any of the following:
+
+    (a) any file in Source Code Form that results from an addition to,
+        deletion from, or modification of the contents of Covered
+        Software; or
+
+    (b) any new file in Source Code Form that contains any Covered
+        Software.
+
+1.10. "Standard Interface"
+    means an interface that either is an official standard defined by a
+    recognized standards body, or, in the case of interfaces specified
+    for a particular programming language, one that is widely used among
+    developers working in that language.
+
+1.11. "Patent Claims" of a Contributor
+    means any patent claim(s), including without limitation, method,
+    process, and apparatus claims, in any patent Licensable by such
+    Contributor that would be infringed, but for the grant of the
+    License, by the making, using, selling, offering for sale, having
+    made, import, or transfer of either its Contributions or its
+    Contributor Version.
+
+1.12. "Secondary License"
+    means either the GNU General Public License, Version 2.0, the GNU
+    Lesser General Public License, Version 2.1, the GNU Affero General
+    Public License, Version 3.0, or any later versions of those
+    licenses.
+
+1.13. "Source Code Form for Such Modifications"
+    means Source Code Form to the extent it contains the Modifications
+    made by a particular Contributor.
+
+2. Purpose and License Terms
+----------------------------
+
+2.1. The License
+    This License governs use, redistribution and modification of
+    Covered Software. It does not govern any other agreements between
+    parties, and it does not grant any rights to any other software
+    or services.
+
+2.2. Effect of This License
+    You and any recipient of Covered Software agree to be bound by this
+    License. Any other terms or conditions (whether stated in the text
+    of a notice, in an agreement, or otherwise) are void with respect
+    to this License and Covered Software, except as expressly provided
+    in Section 3.4. "Further Restrictions" below.
+
+2.3. Grant of Patent License
+    Each Contributor hereby grants You a world-wide, royalty-free,
+    non-exclusive license:
+
+    (a) under intellectual property rights (other than patent or
+        trademark) Licensable by such Contributor to use, reproduce,
+        make available, and have made available its Contributions,
+        in Source Code Form and Object Code Form;
+
+    (b) under Patent Claims of such Contributor to make, use, sell,
+        offer for sale, have made, import, and otherwise transfer
+        either its Contributions or its Contributor Version, subject to
+        conditions and limitations as described in Section 3.
+
+    For purposes of this Section 2.3, "Contributor Version" means a
+    Contribution embodied in a form other than Source Code Form,
+    including the transfer of such a Contribution in any medium,
+    whether by tangible object, file transfer, or otherwise.
+
+2.4. Grant of Copyright License
+    Each Contributor hereby grants You a world-wide, royalty-free,
+    non-exclusive license:
+
+    (a) under intellectual property rights (other than patent or
+        trademark) Licensable by such Contributor to use, reproduce,
+        make available, and have made available its Contributions,
+        in Source Code Form and Object Code Form; and
+
+    (b) under Patent Claims of such Contributor to make, use, sell,
+        offer for sale, have made, import, and otherwise transfer
+        either its Contributions or its Contributor Version.
+
+3. Conditions and Limitations
+-----------------------------
+
+3.1. No Trademark License
+    This License does not grant permission to use the trade names,
+    trademarks, service marks, or product names of the Licensor,
+    except as required for reasonable and customary use in describing
+    the origin of the Covered Software and reproducing the content of
+    the NOTICE file.
+
+3.2. Fair Dealing
+    Nothing in this License grants You any right to use, reproduce,
+    make available, or have made available Covered Software in any way
+    that would infringe any moral rights of the Licensor or any
+    rights of publicity or privacy of any person.
+
+3.3. Warranty Disclaimer
+    Covered Software is provided under this License on an "as is"
+    basis, without warranty of any kind, either expressed, implied or
+    statutory, including, without limitation, warranties that the
+    Covered Software is free of defects, merchantable, fit for a
+    particular purpose or non-infringing. The entire risk as to the
+    quality and performance of the Covered Software is with You.
+    Should any Covered Software prove defective in any respect, You
+    (not any Contributor) assume the cost of any necessary servicing,
+    repair, or correction. This disclaimer of warranty constitutes an
+    essential part of this License. No use of any Covered Software is
+    authorized under this License except under this disclaimer.
+
+3.4. Limitation of Liability
+    Under no circumstances and under no legal theory, whether tort
+    (including negligence), contract, or otherwise, shall any
+    Contributor, or anyone who distributes Covered Software as
+    permitted above, be liable to You for any direct, indirect,
+    special, incidental, or consequential damages of any character
+    including, without limitation, damages for lost profits, loss of
+    goodwill, work stoppage, computer failure or malfunction, or any
+    and all other commercial damages or losses, even if such party
+    shall have been informed of the possibility of such damages. This
+    limitation of liability shall not apply to liability for death or
+    personal injury resulting from such party's negligence to the
+    extent applicable law prohibits such limitation. Some
+    jurisdictions do not allow the exclusion or limitation of
+    incidental or consequential damages, so this exclusion and
+    limitation may not apply to You.
+
+3.5. Acceptance of Terms
+    By using, reproducing, making available, distributing, or
+    modifying Covered Software, You indicate that You have read and
+    understand this License and agree to be bound by it on behalf of
+    Yourself and anyone You distribute Covered Software to.
+
+4. General Terms
+----------------
+
+4.1. Modifications
+    The Covered Software may be modified only if You comply with the
+    terms of this License with respect to the Modified Covered
+    Software, including making the Source Code Form for such
+    Modifications available under this License.
+
+4.2. Distribution
+    You may distribute Covered Software (including Modified Versions)
+    provided that You:
+
+    (a) comply with the terms of this License with respect to the
+        Covered Software You distribute; and
+
+    (b) ensure that all recipients of the Covered Software receive a
+        copy of this License (or a later version, if permitted) with
+        the Covered Software.
+
+4.3. Larger Work
+    You may create and distribute a Larger Work under terms of Your
+    choice, provided that You also comply with the requirements of
+    this License for the Covered Software. If the Larger Work is a
+    combination of Covered Software with a work governed by one or
+    more Primary Licenses, the terms of the Primary License(s) govern
+    the Covered Software portion of the Larger Work.
+
+4.4. Notices
+    You may not remove or alter the substance of any license notices
+    (including copyright notices, patent notices, disclaimers of
+    warranty, or limitations of liability) contained within the
+    Source Code Form of the Covered Software, except that You may
+    alter any license notices to the extent required to remedy known
+    factual inaccuracies.
+
+5. Inability to Comply Due to Statute or Regulation
+---------------------------------------------------
+
+If it is impossible for You to comply with any of the terms of this
+License with respect to some or all of the Covered Software due to
+statute, judicial order, or regulation, then You must separate the
+Covered Software from the other components of your work and You must
+comply with the terms of this License with respect to such Covered
+Software.
+
+6. Termination
+--------------
+
+6.1. The rights granted under this License will terminate
+    automatically if You fail to comply with any of its material terms
+    or conditions, unless such failure is cured within thirty (30)
+    days of Your becoming aware of the failure.
+
+6.2. If You assert a patent infringement claim (excluding declaratory
+    judgment actions) against a Contributor alleging that the
+    Contributor's Contribution directly infringes a patent, then all
+    rights granted by that Contributor under this License shall
+    terminate upon sixty (60) days' notice from the Contributor unless
+    You agree, in a writing signed by the Contributor, to be bound by
+    a license for the patent acceptable to the Contributor.
+
+6.3. If You assert a patent infringement claim against a Contributor
+    alleging that such Contributor's Contribution directly infringes
+    a patent, and the final court decision determines such claim to
+    be valid, then all rights granted by such Contributor under this
+    License shall survive such final court decision only if You agree,
+    in a writing signed by such Contributor, to be bound by a license
+    for the patent acceptable to such Contributor.
+
+7. Disclaimer of Warranty
+-------------------------
+
+Covered Software is provided under this License on an "as is"
+basis, without warranty of any kind, either expressed, implied or
+statutory, including, without limitation, warranties that the
+Covered Software is free of defects, merchantable, fit for a
+particular purpose or non-infringing. The entire risk as to the
+quality and performance of the Covered Software is with You.
+Should any Covered Software prove defective in any respect, You
+(not any Contributor) assume the cost of any necessary servicing,
+repair, or correction. This disclaimer of warranty constitutes an
+essential part of this License. No use of any Covered Software is
+authorized under this License except under this disclaimer.
+
+8. Limitation of Liability
+--------------------------
+
+Under no circumstances and under no legal theory, whether tort
+(including negligence), contract, or otherwise, shall any Contributor,
+or anyone who distributes Covered Software as permitted above, be
+liable to You for any direct, indirect, special, incidental, or
+consequential damages of any character including, without limitation,
+damages for lost profits, loss of goodwill, work stoppage, computer
+failure or malfunction, or any and all other commercial damages or
+losses, even if such party shall have been informed of the possibility
+of such damages. This limitation of liability shall not apply to
+liability for death or personal injury resulting from such party's
+negligence to the extent applicable law prohibits such limitation. Some
+jurisdictions do not allow the exclusion or limitation of incidental or
+consequential damages, so this exclusion and limitation may not apply
+to You.
+
+9. Accepting Warranty or Additional Liability
+---------------------------------------------
+
+While redistributing the Covered Software or Modified Versions
+thereof, You may choose to offer, and charge a fee for, acceptance of
+support, warranty, indemnity, or other liability obligations and/or
+rights consistent with this License. However, in accepting such
+obligations, You may act only on Your own behalf and on Your sole
+responsibility, not on behalf of any other Contributor, and only if
+You agree to indemnify, defend, and hold each Contributor harmless for
+any liability incurred by, or claims asserted against, such Contributor
+by reason of your accepting any such warranty or additional liability.
+
+END OF TERMS AND CONDITIONS
