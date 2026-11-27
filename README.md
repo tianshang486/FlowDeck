@@ -14,13 +14,11 @@
 
 ### 界面预览
 
-> 发布前把 `<你的GitHub用户名>` 替换为实际用户名（PyPI 页面引用图片需要 GitHub 绝对链接）。
-
 | 总览 | 流水线 |
 |---|---|
-| ![总览](https://raw.githubusercontent.com/<你的GitHub用户名>/flowdeck/main/docs/screenshots/dashboard.jpg) | ![流水线](https://raw.githubusercontent.com/<你的GitHub用户名>/flowdeck/main/docs/screenshots/pipelines.jpg) |
+| ![总览](https://raw.githubusercontent.com/tianshang486/flowdeck/main/docs/screenshots/dashboard.jpg) | ![流水线](https://raw.githubusercontent.com/tianshang486/flowdeck/main/docs/screenshots/pipelines.jpg) |
 | **任务配置** | **通知规则** |
-| ![任务配置](https://raw.githubusercontent.com/<你的GitHub用户名>/flowdeck/main/docs/screenshots/ui-tasks.jpg) | ![通知规则](https://raw.githubusercontent.com/<你的GitHub用户名>/flowdeck/main/docs/screenshots/notifications.jpg) |
+| ![任务配置](https://raw.githubusercontent.com/tianshang486/flowdeck/main/docs/screenshots/ui-tasks.jpg) | ![通知规则](https://raw.githubusercontent.com/tianshang486/flowdeck/main/docs/screenshots/notifications.jpg) |
 
 ### 核心能力
 
@@ -115,9 +113,9 @@ A configuration-as-code Python scheduling framework. FastAPI + Vue3, with the we
 
 | Dashboard | Pipelines |
 |---|---|
-| ![Dashboard](https://raw.githubusercontent.com/<你的GitHub用户名>/flowdeck/main/docs/screenshots/dashboard.jpg) | ![Pipelines](https://raw.githubusercontent.com/<你的GitHub用户名>/flowdeck/main/docs/screenshots/pipelines.jpg) |
+| ![Dashboard](https://raw.githubusercontent.com/tianshang486/flowdeck/main/docs/screenshots/dashboard.jpg) | ![Pipelines](https://raw.githubusercontent.com/tianshang486/flowdeck/main/docs/screenshots/pipelines.jpg) |
 | **UI-configured Tasks** | **Notification Rules** |
-| ![UI Tasks](https://raw.githubusercontent.com/<你的GitHub用户名>/flowdeck/main/docs/screenshots/ui-tasks.jpg) | ![Notifications](https://raw.githubusercontent.com/<你的GitHub用户名>/flowdeck/main/docs/screenshots/notifications.jpg) |
+| ![UI Tasks](https://raw.githubusercontent.com/tianshang486/flowdeck/main/docs/screenshots/ui-tasks.jpg) | ![Notifications](https://raw.githubusercontent.com/tianshang486/flowdeck/main/docs/screenshots/notifications.jpg) |
 
 ### Key Features
 
