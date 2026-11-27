@@ -24,5 +24,11 @@ Thumbs.db
 
 # 日志
 *.log
+
+# PyPI token（本地凭据，绝不入库）
+scripts/pypi_token.local
 src/flowdeck/static
-docs/
+# 文档目录：忽略内部资料，但截图需要随仓库分发（README 引用）
+docs/*
+!docs/screenshots/
+!docs/screenshots/**
